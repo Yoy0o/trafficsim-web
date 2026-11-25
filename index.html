@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="description"
+      content="TrafficSim Web — 基于 Web 的交通与人流仿真推演平台：建筑人流、仓储设备、道路交叉口三场景共用一个确定性内核"
+    />
+    <title>TrafficSim Web · 交通仿真推演平台</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2322d3ee' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='7' cy='17' r='2'/%3E%3Ccircle cx='17' cy='7' r='2'/%3E%3Cpath d='M7 15V9a2 2 0 0 1 2-2h6'/%3E%3Cpath d='M17 9v6a2 2 0 0 1-2 2H9'/%3E%3C/svg%3E"
+    />
+  </head>
+  <body>
+    <div id="app">
+      <header id="topbar">
+        <div class="brand">
+          <span class="mark">◈</span>
+          <span>TrafficSim Web</span>
+          <span class="ver">v0.2</span>
+        </div>
+        <div id="scenario-tabs" class="scenario-tabs"></div>
+        <div id="headline" class="headline"></div>
+      </header>
+
+      <div id="main">
+        <aside id="left" class="panel">
+          <div class="section">
+            <h3>场景说明</h3>
+            <div class="body">
+              <div id="blurb" class="help"></div>
+              <div class="row" style="margin-top: 8px">
+                <select id="preset" class="compact" style="flex: 1"></select>
+              </div>
+              <div class="row" style="margin-top: 6px">
+                <button id="reset-defaults">恢复默认</button>
+                <button id="seed-new" title="换一个随机种子重跑">换种子</button>
+                <button id="reset-view">复位视角</button>
+              </div>
+            </div>
+          </div>
+          <div class="section">
+            <h3>数据</h3>
+            <div class="body">
+              <div id="dataset"></div>
+            </div>
+          </div>
+          <div id="params"></div>
+        </aside>
+
+        <section id="center">
+          <div id="viewport">
+            <canvas id="view"></canvas>
+            <div id="overlay-controls"></div>
+            <div id="legend"></div>
+            <div id="agent-legend"></div>
+          </div>
+          <div id="dock">
+            <div id="charts"></div>
+          </div>
+        </section>
+
+        <aside id="right" class="panel">
+          <div id="error" class="error-box" style="display: none"></div>
+          <div class="section">
+            <h3>关键指标</h3>
+            <div class="body"><div id="kpis"></div></div>
+          </div>
+          <div class="section">
+            <h3>参数化推演</h3>
+            <div class="body"><div id="experiments"></div></div>
+          </div>
+          <div class="section collapsed">
+            <h3>模型说明与数据来源</h3>
+            <div class="body"><div id="notes"></div></div>
+          </div>
+        </aside>
+      </div>
+
+      <footer id="statusbar"></footer>
+    </div>
+
+    <div id="boot">
+      <div class="boot-card">
+        <div class="spinner"></div>
+        <div>TrafficSim Web 正在启动…</div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

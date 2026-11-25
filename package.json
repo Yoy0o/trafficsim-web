@@ -1,0 +1,46 @@
+{
+  "name": "trafficsim-web",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Browser-based multi-domain traffic & flow simulation platform — one deterministic kernel, three scenario packs (building pedestrian flow, warehouse equipment, road intersection)",
+  "keywords": [
+    "traffic-simulation",
+    "pedestrian-dynamics",
+    "social-force-model",
+    "idm",
+    "mobil",
+    "signal-control",
+    "agv",
+    "mapf",
+    "discrete-event-simulation",
+    "threejs",
+    "typescript",
+    "digital-twin"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "fetch-osm": "node scripts/fetch-osm.mjs",
+    "make-case": "node scripts/make-case.mjs",
+    "run-case": "node scripts/run-case.mjs"
+  },
+  "dependencies": {
+    "three": "^0.187.0",
+    "uplot": "^1.6.32"
+  },
+  "devDependencies": {
+    "@types/three": "^0.187.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.8",
+    "vitest": "^5.1.0"
+  }
+}

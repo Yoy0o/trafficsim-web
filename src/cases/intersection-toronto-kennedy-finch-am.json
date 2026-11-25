@@ -1,0 +1,108 @@
+{
+  "format": "trafficsim-case/1",
+  "scenario": "intersection",
+  "id": "toronto-kennedy-finch-am",
+  "label": "多伦多 Kennedy Rd / Finch Ave E · 早高峰 07:30–09:30",
+  "note": "郊区主干路十字路口，实测转向量 + OSM 车道数；两小时窗口含高峰上升与回落",
+  "meta": {
+    "source": "City of Toronto Open Data · Traffic Volumes – Multimodal Intersection Turning Movement Counts（count_id 109732，2024-06-11 周二，14 小时视频计数）；车道与限速取自 OpenStreetMap",
+    "license": "Open Government Licence – Toronto；OSM 数据 © OpenStreetMap contributors (ODbL)",
+    "url": "https://open.toronto.ca/dataset/traffic-volumes-at-intersections-for-all-modes/",
+    "retrieved": "2026-11-25",
+    "derivation": "窗口 07:30–09:30（8 个 15 分钟计数），各进口流量取窗口小时均值，转向比例取窗口合计；车型比例 = 货车 217、公交 197 / 机动车 7607；行人量为各横道窗口小时均值；需求曲线由逐 15 分钟机动车总量归一化",
+    "caveats": [
+      "流量计数是通过量而非到达需求：过饱和时段的真实需求会高于计数",
+      "信号配时未取得实测方案，按 Webster 法由流量自动配时（保护左转四相位）",
+      "OSM 标注四个进口均为 4 条进口车道（左转专用 + 直行；北、西进口另有右转专用道），模型统一按 左 / 直 / 直 / 直右 渠化，限速取 Kennedy Rd 的 60 km/h",
+      "进口道建模长度取 300 m（参数上限），避免高峰排队被模型边界截断；超出部分在入口外竖向排队并计入延误"
+    ]
+  },
+  "values": {
+    "volN": 928,
+    "volE": 969,
+    "volS": 1102,
+    "volW": 806,
+    "truckShare": 3,
+    "busShare": 3,
+    "profile": "custom",
+    "horizon": 7200,
+    "lanes": 4,
+    "speedLimit": 60,
+    "approachLength": 300
+  },
+  "data": {
+    "turns": {
+      "N": {
+        "L": 130,
+        "T": 1572,
+        "R": 153
+      },
+      "E": {
+        "L": 231,
+        "T": 1614,
+        "R": 93
+      },
+      "S": {
+        "L": 347,
+        "T": 1607,
+        "R": 249
+      },
+      "W": {
+        "L": 166,
+        "T": 1200,
+        "R": 245
+      }
+    },
+    "peds": {
+      "N": 78,
+      "E": 93,
+      "S": 61,
+      "W": 67
+    },
+    "profile": [
+      {
+        "t": 0,
+        "f": 0.7446
+      },
+      {
+        "t": 0.0625,
+        "f": 0.7446
+      },
+      {
+        "t": 0.1875,
+        "f": 0.8823
+      },
+      {
+        "t": 0.3125,
+        "f": 0.9665
+      },
+      {
+        "t": 0.4375,
+        "f": 1.0979
+      },
+      {
+        "t": 0.5625,
+        "f": 1.1411
+      },
+      {
+        "t": 0.6875,
+        "f": 1.1463
+      },
+      {
+        "t": 0.8125,
+        "f": 1.0937
+      },
+      {
+        "t": 0.9375,
+        "f": 0.9276
+      },
+      {
+        "t": 1,
+        "f": 0.9276
+      }
+    ]
+  },
+  "observed": {
+    "throughput": 3804
+  }
+}

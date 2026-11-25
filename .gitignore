@@ -1,0 +1,30 @@
+# dependencies / build output
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+.vite/
+
+# logs
+*.log
+npm-debug.log*
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# local env and tooling
+.env
+.env.*
+!.env.example
+.claude/
+
+# downloaded open data (keep the fetch scripts, not the payloads)
+public/data/osm-*.json
+public/data/*.cache.json
+
+# case files built from your own (possibly confidential) data
+cases/private/

@@ -1,0 +1,108 @@
+{
+  "format": "trafficsim-case/1",
+  "scenario": "intersection",
+  "id": "toronto-bay-dundas-pm",
+  "label": "多伦多 Bay St / Dundas St W · 晚高峰 17:00–19:00",
+  "note": "市中心商圈路口：机动车量不大，但四条横道合计每小时 4000+ 行人",
+  "meta": {
+    "source": "City of Toronto Open Data · Traffic Volumes – Multimodal Intersection Turning Movement Counts（count_id 113697，2025-10-15 周三，14 小时视频计数）；车道与限速取自 OpenStreetMap",
+    "license": "Open Government Licence – Toronto；OSM 数据 © OpenStreetMap contributors (ODbL)",
+    "url": "https://open.toronto.ca/dataset/traffic-volumes-at-intersections-for-all-modes/",
+    "retrieved": "2026-11-25",
+    "derivation": "窗口 17:00–19:00（8 个 15 分钟计数），各进口流量取窗口小时均值，转向比例取窗口合计；车型比例 = 货车 45、公交 32 / 机动车 4467；行人量为各横道窗口小时均值；需求曲线由逐 15 分钟机动车总量归一化",
+    "caveats": [
+      "流量计数是通过量而非到达需求：过饱和时段的真实需求会高于计数",
+      "信号配时未取得实测方案，按 Webster 法自动配时（两相位、左转许可）",
+      "OSM 标注两条街均为双向 4 车道、限速 40 km/h；南进口另标有左转车道，但计数时段左转量≈0，按每进口 2 条有效车道建模",
+      "计数含大量自行车（每进口每小时约 100 辆），模型未包含自行车"
+    ]
+  },
+  "values": {
+    "volN": 651,
+    "volE": 578,
+    "volS": 575,
+    "volW": 430,
+    "truckShare": 1,
+    "busShare": 1,
+    "profile": "custom",
+    "horizon": 7200,
+    "lanes": 2,
+    "speedLimit": 40,
+    "protectedLeft": false
+  },
+  "data": {
+    "turns": {
+      "N": {
+        "L": 147,
+        "T": 963,
+        "R": 192
+      },
+      "E": {
+        "L": 35,
+        "T": 1011,
+        "R": 110
+      },
+      "S": {
+        "L": 4,
+        "T": 1010,
+        "R": 136
+      },
+      "W": {
+        "L": 2,
+        "T": 674,
+        "R": 183
+      }
+    },
+    "peds": {
+      "N": 1449,
+      "E": 602,
+      "S": 1054,
+      "W": 1305
+    },
+    "profile": [
+      {
+        "t": 0,
+        "f": 0.8686
+      },
+      {
+        "t": 0.0625,
+        "f": 0.8686
+      },
+      {
+        "t": 0.1875,
+        "f": 1.0423
+      },
+      {
+        "t": 0.3125,
+        "f": 1.173
+      },
+      {
+        "t": 0.4375,
+        "f": 1.0083
+      },
+      {
+        "t": 0.5625,
+        "f": 0.994
+      },
+      {
+        "t": 0.6875,
+        "f": 1.1032
+      },
+      {
+        "t": 0.8125,
+        "f": 0.9492
+      },
+      {
+        "t": 0.9375,
+        "f": 0.8614
+      },
+      {
+        "t": 1,
+        "f": 0.8614
+      }
+    ]
+  },
+  "observed": {
+    "throughput": 2234
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "format": "trafficsim-case/1",
+  "scenario": "building",
+  "id": "melbourne-bourke-saturday",
+  "label": "墨尔本 Bourke St Mall · 周六午后 13:00–16:00",
+  "note": "同一断面周六午后（2026-10-17）：到达强度约为工作日午间的 1.6 倍",
+  "meta": {
+    "source": "City of Melbourne Open Data · Pedestrian Counting System (counts per hour)，传感器 Bourke Street Mall (North) + (South)，2026-10-17（周六）",
+    "license": "CC BY 4.0（City of Melbourne）",
+    "url": "https://data.melbourne.vic.gov.au/explore/dataset/pedestrian-counting-system-monthly-counts-per-hour/",
+    "retrieved": "2026-11-25",
+    "derivation": "3 个 60 分钟计数（13:00 起），列 north + south；到达率取窗口小时均值 5142/h，曲线归一化为均值 1",
+    "caveats": [
+      "计数是步行街断面的双向通过量，不是某栋建筑的进门客流：这里用它代表同等量级商圈的到达强度与时变形态",
+      "建筑几何为参数化双层商业体（非实测平面）；驻留、到访店铺数、安检参数为默认设定"
+    ]
+  },
+  "values": {
+    "profile": "custom",
+    "horizon": 10800,
+    "arrivalRate": 5100
+  },
+  "data": {
+    "profile": [
+      {
+        "t": 0,
+        "f": 0.947
+      },
+      {
+        "t": 0.16667,
+        "f": 0.947
+      },
+      {
+        "t": 0.5,
+        "f": 1.0135
+      },
+      {
+        "t": 0.83333,
+        "f": 1.0394
+      },
+      {
+        "t": 1,
+        "f": 1.0394
+      }
+    ]
+  }
+}

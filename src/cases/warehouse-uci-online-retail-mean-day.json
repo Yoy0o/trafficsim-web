@@ -1,0 +1,92 @@
+{
+  "format": "trafficsim-case/1",
+  "scenario": "warehouse",
+  "id": "uci-online-retail-mean-day",
+  "label": "UCI Online Retail 订单画像 · 平均日 11:00–15:00",
+  "note": "真实订单行流水给出的到达曲线与 SKU 热度：这样的订单量需要几台 AMR？",
+  "meta": {
+    "source": "UCI Machine Learning Repository · Online Retail（Daqing Chen, London South Bank University），DOI 10.24432/C5BW33；英国某线上零售商 2010-12-01 至 2011-12-09 全部交易",
+    "license": "CC BY 4.0",
+    "url": "https://archive.ics.uci.edu/dataset/352/online+retail",
+    "retrieved": "2026-11-25",
+    "derivation": "528886 条有效订单行、20538 张订单、3919 个 SKU、305 个作业日；日内窗口 11:00–15:00 的逐小时平均行数 × mean 日系数 1.00（日行数：均值 1734，P95 3341，最大 5286）；到站任务率 = 行/小时 221 ÷ 每次到站 1 行；热度曲线为 SKU 按行数降序的累计占比；单均行数 均值 25.8、中位 15",
+    "caveats": [
+      "模型中一张“订单”= 一次货架到站任务；到站行数按 --lines-per-visit 折算，是假设而非实测",
+      "热度曲线按“最畅销 SKU 放最近货位”铺到货位上，是给定需求偏度下的乐观上界",
+      "仓库布局为参数化生成并按该订单量级缩小（6 组货架、2 个工位），不是该零售商的实际仓库"
+    ]
+  },
+  "values": {
+    "orderRate": 220,
+    "linesPerOrder": 1,
+    "profile": "custom",
+    "horizon": 14400,
+    "rackBlocks": 6,
+    "blockLength": 20,
+    "stations": 2,
+    "chargers": 2,
+    "robots": 8
+  },
+  "data": {
+    "profile": [
+      {
+        "t": 0,
+        "f": 0.8315
+      },
+      {
+        "t": 0.125,
+        "f": 0.8315
+      },
+      {
+        "t": 0.375,
+        "f": 1.1409
+      },
+      {
+        "t": 0.625,
+        "f": 1.0494
+      },
+      {
+        "t": 0.875,
+        "f": 0.9782
+      },
+      {
+        "t": 1,
+        "f": 0.9782
+      }
+    ],
+    "pickCurve": [
+      {
+        "share": 0.01,
+        "picks": 0.0954
+      },
+      {
+        "share": 0.02,
+        "picks": 0.1594
+      },
+      {
+        "share": 0.05,
+        "picks": 0.293
+      },
+      {
+        "share": 0.1,
+        "picks": 0.4457
+      },
+      {
+        "share": 0.2,
+        "picks": 0.6436
+      },
+      {
+        "share": 0.3,
+        "picks": 0.7712
+      },
+      {
+        "share": 0.5,
+        "picks": 0.9193
+      },
+      {
+        "share": 0.8,
+        "picks": 0.9933
+      }
+    ]
+  }
+}
