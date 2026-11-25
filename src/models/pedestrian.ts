@@ -71,6 +71,10 @@ export interface PedParams {
   maxAccel: number;
 }
 
+/** Reach of the sidestep response beyond body contact, m, and its strength relative to the repulsion. */
+const EVADE_RANGE = 1.5;
+const EVADE_GAIN = 0.9;
+
 export const DEFAULT_PED_PARAMS: PedParams = {
   tau: 0.5,
   socialA: 14,
@@ -325,6 +329,9 @@ export class PedestrianEngine {
       const pinned = holds(i);
       let ax = 0;
       let ay = 0;
+      // Unit heading the agent wants to walk in; (0,0) when it has none.
+      let hx = 0;
+      let hy = 0;
 
       // Recovery: an agent inside geometry can never descend its floor field,
       // so it would stand still for the rest of the run and silently bias the
@@ -350,6 +357,10 @@ export class PedestrianEngine {
           vTarget = store.vFree[i] * (1 - p.fdWeight) + vFd * p.fdWeight;
         }
         if (!ok) vTarget = 0;
+        else {
+          hx = this.desired[0];
+          hy = this.desired[1];
+        }
         ax += (this.desired[0] * vTarget - store.vx[i]) / p.tau;
         ay += (this.desired[1] * vTarget - store.vy[i]) / p.tau;
       } else {
@@ -384,6 +395,31 @@ export class PedestrianEngine {
         const mag = p.socialA * Math.exp((rsum - d) / p.socialB) * aniso;
         ax += mag * nx;
         ay += mag * ny;
+        // Evasion. Plain social force pushes two people who meet head-on
+        // straight back along their line of approach: neither yields
+        // sideways, so in a doorway or at a busy node opposing streams lock,
+        // the knot's density rises, the fundamental-diagram cap slows
+        // everyone inside it, and it grows until the floor is full. People do
+        // not do that — they step aside, to a conventional side when someone
+        // is coming at them and around whichever side is nearer when someone
+        // is standing in the way.
+        if ((hx !== 0 || hy !== 0) && d < rsum + EVADE_RANGE) {
+          const ahead = -(nx * hx + ny * hy); // > 0: j is in front of me
+          if (ahead > 0.35) {
+            const closing = store.vx[j] * hx + store.vy[j] * hy; // j's speed along my heading
+            if (closing < 0.2) {
+              let lx = hy; // my right-hand side
+              let ly = -hx;
+              if (closing > -0.2 && nx * lx + ny * ly < 0) {
+                // Standing obstacle that I am already left of: pass on the left.
+                lx = -lx;
+                ly = -ly;
+              }
+              ax += EVADE_GAIN * mag * lx;
+              ay += EVADE_GAIN * mag * ly;
+            }
+          }
+        }
         if (d < rsum) {
           const overlap = rsum - d;
           ax += p.contactK * overlap * nx;

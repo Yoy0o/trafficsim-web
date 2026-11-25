@@ -455,6 +455,16 @@ describe('building data', () => {
     expect(s.walkTime).toBeGreaterThan(30);
   });
 
+  it('keeps the mall corridor flowing over a long run (silting regression)', () => {
+    // The escalator wells used to lie across the spine corridor with their
+    // landings in the two 1.5 m slots that were left. Nothing looked wrong for
+    // twenty minutes; after forty, walkers outnumbered shoppers and the count
+    // of people who had left stalled (275 by t = 2400 s, against ~500 now).
+    const s = run('building', { ...mod.defaults, arrivalRate: 3200, profile: 'flat', warmup: 300 }, 20261125, 2400);
+    expect(s.exited).toBeGreaterThan(400);
+    expect(s.walkTime).toBeLessThan(150);
+  });
+
   it('splits arrivals between entrances as the case says', () => {
     const base = { ...mod.defaults, arrivalRate: 3000, profile: 'flat', securityLanes: 2, securityTime: 6, warmup: 60 };
     const even = run('building', base, 13, 420);

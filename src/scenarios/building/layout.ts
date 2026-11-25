@@ -33,6 +33,11 @@ export interface Zone {
   /** Mean dwell time multiplier. */
   dwellScale: number;
   /**
+   * Centre of the unit's doorway, when it has one. Visitors keep walking past
+   * it before they start to dwell, and nobody stands in its apron.
+   */
+  door?: [number, number];
+  /**
    * Visitors leave the model when their dwell here ends (they board a train,
    * pass a ticket line). Only set by imported floor plans.
    */
@@ -201,6 +206,7 @@ export function buildBuilding(opts: BuildingOptions): BuildingLayout {
           rect: [x0, roomY, unitW, depth],
           weight: anchor ? 2.6 : 1,
           dwellScale: anchor ? 1.8 : 1,
+          door: [doorX + doorW / 2, frontY + WALL / 2],
         });
         blocks.push({
           ring: rectRing(x0 + 0.3, roomY + 0.3, unitW - 0.6, depth - 0.6),
@@ -213,16 +219,25 @@ export function buildBuilding(opts: BuildingOptions): BuildingLayout {
       }
     }
 
-    // Escalator wells in the spine: a blocked footprint with a boarding mouth.
+    // Escalator wells in the spine, laid *along* the corridor.
+    //
+    // They used to lie across it: an 11 m well in a 14 m corridor left two
+    // 1.5 m slots against the shopfronts, and the boarding and alighting
+    // points sat in exactly those slots. Every east-west walker, everyone
+    // queueing to ride and everyone stepping off shared them, and over a
+    // multi-hour run the whole floor silted up (9 in 10 visitors never left).
+    // Parallel to the spine the well takes 2.6 m of the width, traffic passes
+    // on both sides, and each mouth opens onto the corridor axis.
     for (let e = 0; e < opts.escalators; e++) {
       const frac = (e + 1) / (opts.escalators + 1);
       const ex = W * frac;
       const wellW = 2.6;
-      const wellL = Math.min(cw - 1.2, 11);
-      const y0 = H / 2 - wellL / 2;
-      stampWall(grid, ex - wellW / 2, y0, wellW, wellL);
+      const wellL = Math.min(11, W / (opts.escalators + 1) - 6);
+      const x0 = ex - wellL / 2;
+      const yMid = H / 2;
+      stampWall(grid, x0, yMid - wellW / 2, wellL, wellW);
       blocks.push({
-        ring: rectRing(ex - wellW / 2, y0, wellW, wellL),
+        ring: rectRing(x0, yMid - wellW / 2, wellL, wellW),
         z,
         height: 1.1,
         color: 0x475569,
@@ -230,25 +245,28 @@ export function buildBuilding(opts: BuildingOptions): BuildingLayout {
       });
       paths.push({
         id: `esc-${level}-${e}`,
-        points: [ex, y0, ex, y0 + wellL],
+        points: [x0, yMid, x0 + wellL, yMid],
         z: z + 1.15,
         width: wellW - 0.4,
         color: 0x64748b,
         dash: 0.6,
         role: 'escalator-run',
       });
-      // Boarding at the south mouth, alighting at the north mouth, so up and
-      // down runs do not fight for the same floor space.
+      // Up runs board at the west mouth and alight at the east mouth; down
+      // runs do the reverse, so on each floor one mouth is for boarding and
+      // the other for alighting — the two streams never share a landing.
+      const west = x0 - 1.4;
+      const east = x0 + wellL + 1.4;
       if (level === 0) {
         portals.push({
           id: portals.length,
           label: `扶梯${e + 1} 上行`,
           from: 0,
           to: 1,
-          bx: ex,
-          by: y0 - 1.4,
-          ax: ex,
-          ay: y0 + wellL + 1.4,
+          bx: west,
+          by: yMid,
+          ax: east,
+          ay: yMid,
           travel: opts.escalatorTravel,
           rate: opts.escalatorRate,
         });
@@ -258,18 +276,18 @@ export function buildBuilding(opts: BuildingOptions): BuildingLayout {
           label: `扶梯${e + 1} 下行`,
           from: 1,
           to: 0,
-          bx: ex,
-          by: y0 + wellL + 1.4,
-          ax: ex,
-          ay: y0 - 1.4,
+          bx: west,
+          by: yMid,
+          ax: east,
+          ay: yMid,
           travel: opts.escalatorTravel,
           rate: opts.escalatorRate,
         });
       }
       markers.push({
         id: `esc-marker-${level}-${e}`,
-        x: ex,
-        y: level === 0 ? y0 - 1.4 : y0 + wellL + 1.4,
+        x: west,
+        y: yMid,
         z,
         kind: 'portal',
         label: level === 0 ? '上行扶梯' : '下行扶梯',

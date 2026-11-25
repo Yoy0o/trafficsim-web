@@ -89,6 +89,9 @@ function describeBuildingData(data: ParamData): string[] {
   return out;
 }
 
+/** Radius around a unit's doorway that is kept for walking, m. */
+const DOOR_APRON = 3.5;
+
 const KIND_VISITOR = 0;
 const KIND_STAFF = 1;
 const FIELD_CELL = 1.5;
@@ -235,8 +238,14 @@ export class BuildingScenario implements Scenario {
     // Security screening just inside each main entrance.
     const lanes = Math.round(num(values, 'securityLanes', 4));
     for (let i = 0; i < mains.length; i++) {
-      const e = mains[i];
-      const [ix, iy] = e.inward;
+      const [ix, iy] = mains[i].inward;
+      // People coming in keep to one half of the doorway and people going out
+      // take the other, as at any staffed entrance. With both on the centre
+      // line, the screening queue (which stands still) sat exactly where the
+      // exit stream needed to pass, and at ~3800 P/h the doorway locked solid.
+      const width = this.layout.exits[mains[i].exitId].width;
+      const e = { x: mains[i].x + iy * (width / 4), y: mains[i].y - ix * (width / 4) };
+      this.entryPoints.push({ x: e.x, y: e.y, spread: Math.max(0.4, Math.min(2.5, width / 4 - 0.3)) });
       const sx = e.x + ix * 3.5;
       const sy = e.y + iy * 3.5;
       this.security.push(
@@ -258,8 +267,9 @@ export class BuildingScenario implements Scenario {
       const servers = Math.max(1, Math.ceil(portal.rate * portal.travel));
       this.portalQueues.push(
         new ServicePoint(`portal-${portal.id}`, portal.bx, portal.by, servers, {
-          qx: 0,
-          qy: portal.from === 0 ? -1 : 1,
+          // The line forms behind the boarding point, away from the run.
+          qx: (portal.bx - portal.ax) / Math.max(1e-6, Math.hypot(portal.bx - portal.ax, portal.by - portal.ay)),
+          qy: (portal.by - portal.ay) / Math.max(1e-6, Math.hypot(portal.bx - portal.ax, portal.by - portal.ay)),
           spacing: 0.5,
           capacity: 400,
         }),
@@ -289,6 +299,21 @@ export class BuildingScenario implements Scenario {
   }
 
   private readonly exitServiceTime: number[] = [];
+  /** Where arrivals appear at each main entrance: the inbound half of the door. */
+  private readonly entryPoints: { x: number; y: number; spread: number }[] = [];
+
+  /**
+   * Distance from a point to a door, treating the door as what it is — an
+   * opening as wide as its clear width — rather than a point at its centre.
+   * Someone leaving has reached the door wherever along it they arrive.
+   */
+  private doorDistance(door: { x: number; y: number; width: number }, x: number, y: number): number {
+    const half = door.width / 2;
+    const onSideWall = door.x < 1 || door.x > this.layout.width - 1;
+    const dx = onSideWall ? x - door.x : Math.max(0, Math.abs(x - door.x) - half);
+    const dy = onSideWall ? Math.max(0, Math.abs(y - door.y) - half) : y - door.y;
+    return Math.hypot(dx, dy);
+  }
 
   // ----------------------------------------------------------------- spawning
   private spawn(): void {
@@ -301,7 +326,13 @@ export class BuildingScenario implements Scenario {
         // that starts inside geometry has no floor-field gradient to follow.
         // Spread along the door line, shallow along the walking direction.
         const across = e.inward[0] !== 0;
-        const spot = this.walkableNear(e.x, e.y, across ? 1.2 : 2.5, across ? 2.5 : 1.2);
+        const entry = this.entryPoints[i];
+        const spot = this.walkableNear(
+          entry.x,
+          entry.y,
+          across ? 1.2 : entry.spread,
+          across ? entry.spread : 1.2,
+        );
         const idx = this.store.spawn(
           spot[0],
           spot[1],
@@ -619,7 +650,13 @@ export class BuildingScenario implements Scenario {
           this.store.x[i] >= zone.rect[0] &&
           this.store.x[i] <= zone.rect[0] + zone.rect[2] &&
           this.store.y[i] >= zone.rect[1] &&
-          this.store.y[i] <= zone.rect[1] + zone.rect[3]
+          this.store.y[i] <= zone.rect[1] + zone.rect[3] &&
+          // Clear of the doorway first. A visitor who "arrives" on the
+          // threshold turns into a slow-drifting obstacle in the one place
+          // everybody else has to pass; enough of them and the door clots,
+          // then the corridor outside it (seen 2.5 h into a rising afternoon).
+          (!zone.door ||
+            Math.hypot(this.store.x[i] - zone.door[0], this.store.y[i] - zone.door[1]) > DOOR_APRON)
         ) {
           this.store.state[i] = PedState.Dwelling;
           this.store.timer[i] = Math.max(
@@ -630,8 +667,12 @@ export class BuildingScenario implements Scenario {
           // through the shop rather than piling up in its doorway (which would
           // throttle everyone behind them).
           if (plan) {
-            plan.dx = zone.rect[0] + this.rng.range(1, Math.max(1.2, zone.rect[2] - 1));
-            plan.dy = zone.rect[1] + this.rng.range(1, Math.max(1.2, zone.rect[3] - 1));
+            // ...and somewhere that is not the door apron either.
+            for (let attempt = 0; attempt < 6; attempt++) {
+              plan.dx = zone.rect[0] + this.rng.range(1, Math.max(1.2, zone.rect[2] - 1));
+              plan.dy = zone.rect[1] + this.rng.range(1, Math.max(1.2, zone.rect[3] - 1));
+              if (!zone.door || Math.hypot(plan.dx - zone.door[0], plan.dy - zone.door[1]) > DOOR_APRON + 1.5) break;
+            }
           }
           if (plan && !plan.reachedFirst) {
             plan.reachedFirst = true;
@@ -652,7 +693,7 @@ export class BuildingScenario implements Scenario {
         const door = this.layout.exits[this.store.dest[i]];
         if (door.level !== this.store.level[i]) continue;
         const sp = this.exitDoors[door.id];
-        if (Math.hypot(this.store.x[i] - door.x, this.store.y[i] - door.y) < 2.5) {
+        if (this.doorDistance(door, this.store.x[i], this.store.y[i]) < 2.5) {
           if (sp.arrive(id, this.t)) this.store.state[i] = PedState.Queueing;
         }
       }
@@ -732,7 +773,7 @@ export class BuildingScenario implements Scenario {
         (id) => {
           const i = this.store.indexOf(id);
           if (i < 0) return true;
-          return Math.hypot(this.store.x[i] - door.x, this.store.y[i] - door.y) < 2.8;
+          return this.doorDistance(door, this.store.x[i], this.store.y[i]) < 2.8;
         },
       );
       for (const id of sp.completed) {
