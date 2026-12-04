@@ -9,7 +9,7 @@
 ```bash
 npm install
 npm run dev       # http://127.0.0.1:5174
-npm test          # 112 个自动化测试
+npm test          # 153 个自动化测试
 npm run build     # 类型检查 + 生产构建
 
 node scripts/run-case.mjs --list                                   # 全部预设与真实数据案例
@@ -31,7 +31,7 @@ node scripts/make-case.mjs help                                    # 把自己�
 
 ## 真实数据案例
 
-预设下拉里的“真实数据案例”分组。每个案例在界面“数据”面板上显示来源、许可、取数口径，以及**哪些是实测、哪些是假设**。
+页眉“方案”下拉里的“真实数据案例”分组。每个案例在左栏“数据”标签页上显示来源、许可、取数口径，以及**哪些是实测、哪些是假设**。
 
 | 场景 | 案例 | 数据（发布方 · 许可） | 接入了什么 |
 | --- | --- | --- | --- |
@@ -97,9 +97,9 @@ node scripts/run-case.mjs cases/x.case.json --seeds 3            # 命令行推�
 
 ## 验证状态
 
-112 个自动化测试全部通过，覆盖：与解析解对照（IDM 平衡间距、Webster 周期公式、M/M/1 与 Erlang-C 等待、Weidmann 基本图、Little 定律）、安全不变量（信号冲突相位、MAPF 无同格无对穿、车辆不重叠）、可复现性（同种子逐位一致、不同种子必然不同）、契约健全性与响应单调性，以及数据接入（案例文件校验与往返、实测曲线归一、分进口几何、栅格地图、楼层平面连通性审计、9 个内置案例逐个构建运行）。
+153 个自动化测试全部通过，覆盖：与解析解对照（IDM 平衡间距、Webster 周期公式、M/M/1 与 Erlang-C 等待、Weidmann 基本图、Little 定律）、安全不变量（信号冲突相位、MAPF 无同格无对穿、车辆不重叠）、可复现性（同种子逐位一致、不同种子必然不同）、契约健全性与响应单调性，以及数据接入（案例文件校验与往返、实测曲线归一、分进口几何、栅格地图、楼层平面连通性审计、9 个内置案例逐个构建运行）。
 
-**已知未解决问题**：参数化商业体在高负荷下淤塞——到达率约 4000 P/h 以下的 3 小时推演稳定（Bourke St 工作日案例），5100 P/h 的周六案例约 1.5 小时后在主力店门口/扶梯落客点节点结块，其结果不可引用。详见 VALIDATION.md 第八节。
+**行人模型的已知边界**：门洞单向通过能力已校到设计规范范围（1.2–1.3 人/米·秒），通道里实际走出的速度比 Weidmann 曲线低 8–16 %（`scripts/bench-bottleneck.mjs`、`scripts/bench-fd.mjs` 可复现）；此前长期不通过的 Bourke St 周六案例（5100 P/h）现在 3 个种子全程稳定。仍然不对的：宽门两股人流对顶时的通过量约为单向的一半，1 m 门不能双向通行；排队比真实人群松一倍；报告的人群密度在靠墙处偏低且上限约 2.5 人/m²；店铺没有容量上限。详见 VALIDATION.md 7.1、7.2 与第八节。
 
 **与现场数据的对照刚起步**：三个路口案例的通过量已与实测计数对上，但延误、排队没有对应的实测值，信号配时也不是实测方案；行人与仓储尚未与任何轨迹数据做定量标定。真实数据案例在这一版里还抓出了 13 个模型缺陷（均已修复并加了回归测试），诚实清单见 [docs/VALIDATION.md](docs/VALIDATION.md)。
 
@@ -120,17 +120,20 @@ node scripts/run-case.mjs cases/x.case.json --seeds 3            # 命令行推�
 ```
 src/core/        场景无关内核：RNG、时钟、栅格/势场、空间索引、指标、需求、快照、案例文件
 src/models/      行为模型库：行人(社会力)、车辆(IDM/MOBIL)、信号、MAPF、调度、服务台、车道网
-src/scenarios/   三个场景包：各自只提供 参数schema + KPIschema + 预设 + 工厂 + 数据校验
+src/scenarios/   三个场景包：各自 schema.ts（参数/指标/预设）+ data.ts（数据校验）+ scenario.ts（模型）+ index.ts
+                 catalog.ts 管理可选的预设与案例（包自带 + 内置案例 + 本次导入）
 src/cases/       9 个内置真实数据案例（JSON，带来源与许可）
 src/worker/      仿真线程：交互模式（发帧）+ 批量模式（只回 summary）
-src/viz/         渲染器：只认 WorldDescriptor + SnapshotData，不认领域概念
-src/ui/          外壳：schema 驱动的面板、数据面板、uPlot 图表、时间轴、推演 runner
-tests/           112 个测试：内核 / 模型 / 场景集成 / 数据接入
-scripts/         make-case.mjs（数据 → 案例）、run-case.mjs（校验 + 无界面推演）、fetch-osm.mjs
+src/viz/         渲染器：只认 WorldDescriptor + SnapshotData，不认领域概念；程序化实体模型、帧间插值、
+                 步态 / 车灯 / 信号灯等显示层动画
+src/ui/          外壳：运行状态（app.ts）、schema 驱动的参数面板、数据面板、uPlot 图表、时间轴、推演 runner、
+                 标签页与浅色/深色主题
+tests/           153 个测试：内核 / 模型 / 信号配时 / 行人涌现行为（门洞、让行、基本图）/ 显示层 / 场景集成 / 数据接入
+scripts/         make-case.mjs（数据 → 案例）、run-case.mjs（校验 + 无界面推演）、bench-bottleneck.mjs / bench-fd.mjs（行人引擎基准）、fetch-osm.mjs
 examples/        每种输入数据的样例，以及由它们生成的案例文件
 ```
 
-仿真内核构建产物是独立的 166 kB chunk（含内置案例数据）且**不依赖 DOM / Three.js**，`scripts/run-case.mjs` 就是直接在 Node 里跑它。
+仿真内核构建产物是独立的 168 kB chunk（含内置案例数据）且**不依赖 DOM / Three.js**，`scripts/run-case.mjs` 就是直接在 Node 里跑它。
 
 ## 数据与许可
 
