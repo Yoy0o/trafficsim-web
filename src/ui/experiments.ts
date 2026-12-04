@@ -2,7 +2,7 @@ import type { KpiDef, ParamDef, ParamValues } from '../core/types';
 import { Welford } from '../core/metrics';
 import { isSuperseded } from '../core/casefile';
 import type { BatchCase, FromWorker } from '../worker/protocol';
-import { clear, downloadText, el, fmt, toCsv } from './dom';
+import { clear, downloadText, el, fmt, toCsv, uid } from './dom';
 
 /**
  * What-if runner.
@@ -24,9 +24,14 @@ import { clear, downloadText, el, fmt, toCsv } from './dom';
 export interface ExperimentContext {
   scenarioId: string;
   values: ParamValues;
-  params: ParamDef[];
-  kpis: KpiDef[];
-  presets: { id: string; label: string; values: ParamValues; kind?: 'synthetic' | 'data' }[];
+  params: readonly ParamDef[];
+  kpis: readonly KpiDef[];
+  presets: readonly {
+    id: string;
+    label: string;
+    values: ParamValues;
+    kind?: 'synthetic' | 'data';
+  }[];
   horizon: number;
   seed: number;
 }
@@ -63,11 +68,7 @@ export class ExperimentPanel {
   private resultsBox!: HTMLElement;
   private sweepFields!: HTMLElement;
 
-  constructor(
-    root: HTMLElement,
-    getContext: () => ExperimentContext,
-    onApply: (values: ParamValues) => void,
-  ) {
+  constructor(root: HTMLElement, getContext: () => ExperimentContext, onApply: (values: ParamValues) => void) {
     this.root = root;
     this.getContext = getContext;
     this.onApply = onApply;
@@ -77,7 +78,7 @@ export class ExperimentPanel {
     clear(this.root);
     const ctx = this.getContext();
 
-    this.modeSelect = el('select', { class: 'compact' }) as HTMLSelectElement;
+    this.modeSelect = el('select');
     const modes: [Mode, string][] = [
       ['sweep', '参数扫描（单因子响应）'],
       ['presets', '方案对比（参数化预设）'],
@@ -90,30 +91,47 @@ export class ExperimentPanel {
     }
     this.modeSelect.addEventListener('change', () => this.syncMode());
 
-    this.paramSelect = el('select', { class: 'compact' }) as HTMLSelectElement;
-    this.kpiSelect = el('select', { class: 'compact' }) as HTMLSelectElement;
-    this.minInput = el('input', { type: 'number', class: 'compact' }) as HTMLInputElement;
-    this.maxInput = el('input', { type: 'number', class: 'compact' }) as HTMLInputElement;
-    this.stepsInput = el('input', { type: 'number', class: 'compact', value: 5, min: 2, max: 12 }) as HTMLInputElement;
-    this.seedsInput = el('input', { type: 'number', class: 'compact', value: 3, min: 1, max: 12 }) as HTMLInputElement;
+    this.paramSelect = el('select');
+    this.kpiSelect = el('select');
+    this.minInput = el('input', { type: 'number' });
+    this.maxInput = el('input', { type: 'number' });
+    this.stepsInput = el('input', {
+      type: 'number',
+      value: 5,
+      min: 2,
+      max: 12,
+    });
+    this.seedsInput = el('input', {
+      type: 'number',
+      value: 3,
+      min: 1,
+      max: 12,
+    });
     this.horizonInput = el('input', {
       type: 'number',
-      class: 'compact',
       value: Math.min(1800, ctx.horizon),
       min: 300,
       step: 300,
-    }) as HTMLInputElement;
+    });
 
     this.populateSelectors(ctx);
     this.paramSelect.addEventListener('change', () => this.syncParamRange());
 
-    this.runButton = el('button', { class: 'primary', text: '运行推演' }) as HTMLButtonElement;
+    this.runButton = el('button', {
+      type: 'button',
+      class: 'primary',
+      text: '运行推演',
+    });
     this.runButton.addEventListener('click', () => (this.running ? this.cancel() : this.run()));
-    const exportButton = el('button', { text: '导出 CSV' }) as HTMLButtonElement;
+    const exportButton = el('button', { type: 'button', text: '导出 CSV' });
     exportButton.addEventListener('click', () => this.exportCsv());
 
     this.progressBar = el('i');
-    this.statusLine = el('div', { class: 'help', text: '选择一个因子，并行跑多组种子后对比均值与置信区间。' });
+    this.statusLine = el('div', {
+      class: 'status-line',
+      role: 'status',
+      text: '选择一个因子，并行跑多组种子后对比均值与置信区间。',
+    });
     this.resultsBox = el('div', { class: 'exp-wrap' });
 
     this.sweepFields = el('div', {}, [
@@ -129,8 +147,11 @@ export class ExperimentPanel {
       labelled('推演模式', this.modeSelect),
       this.sweepFields,
       labelled('排序指标', this.kpiSelect),
-      el('div', { class: 'row' }, [labelled('每组种子数', this.seedsInput), labelled('单次时长 (s)', this.horizonInput)]),
-      el('div', { class: 'row' }, [this.runButton, exportButton]),
+      el('div', { class: 'row' }, [
+        labelled('每组种子数', this.seedsInput),
+        labelled('单次时长 (s)', this.horizonInput),
+      ]),
+      el('div', { class: 'toolbar' }, [this.runButton, exportButton]),
       el('div', { class: 'progress-line' }, [this.progressBar]),
       this.statusLine,
       this.resultsBox,
@@ -169,7 +190,7 @@ export class ExperimentPanel {
 
   private syncMode(): void {
     const mode = this.modeSelect.value as Mode;
-    this.sweepFields.style.display = mode === 'sweep' ? '' : 'none';
+    this.sweepFields.hidden = mode !== 'sweep';
   }
 
   /** Rebuild selectors when the scenario changes. */
@@ -269,7 +290,12 @@ export class ExperimentPanel {
               worker.terminate();
               resolve();
             };
-            worker.postMessage({ type: 'batch', scenario: ctx.scenarioId, horizon, cases: shard });
+            worker.postMessage({
+              type: 'batch',
+              scenario: ctx.scenarioId,
+              horizon,
+              cases: shard,
+            });
           }),
       ),
     );
@@ -295,9 +321,22 @@ export class ExperimentPanel {
     const ctx = this.getContext();
     const kpiKey = this.kpiSelect.value;
     const kpi = ctx.kpis.find((k) => k.key === kpiKey);
-    const groups = new Map<string, { label: string; values: ParamValues | null; stats: Welford; runs: RunRow[] }>();
+    const groups = new Map<
+      string,
+      {
+        label: string;
+        values: ParamValues | null;
+        stats: Welford;
+        runs: RunRow[];
+      }
+    >();
     for (const row of this.rows) {
-      const g = groups.get(row.caseId) ?? { label: row.label, values: null, stats: new Welford(), runs: [] };
+      const g = groups.get(row.caseId) ?? {
+        label: row.label,
+        values: null,
+        stats: new Welford(),
+        runs: [],
+      };
       g.stats.push(row.summary[kpiKey]);
       g.runs.push(row);
       groups.set(row.caseId, g);
@@ -321,8 +360,25 @@ export class ExperimentPanel {
     ]);
     const body = el('tbody');
     entries.forEach(([, g], index) => {
+      // Choosing a row loads that configuration back into the live model —
+      // the step from "the table says B is better" to "show me B running".
+      // It is a real button, so it works from the keyboard too.
+      const stored = this.lastCaseValues.get(g.label);
+      const name = el('td');
+      if (stored) {
+        const apply = el('button', {
+          type: 'button',
+          class: 'link',
+          text: g.label,
+          title: '把该方案参数载入实时视图',
+        });
+        apply.addEventListener('click', () => this.onApply(stored));
+        name.append(apply);
+      } else {
+        name.textContent = g.label;
+      }
       const cells = [
-        el('td', { text: g.label }),
+        name,
         el('td', { text: fmt(g.stats.mean, kpi?.decimals ?? 1) }),
         el('td', { text: fmt(g.stats.ci95, 2) }),
         ...secondary.map((k) => {
@@ -336,14 +392,6 @@ export class ExperimentPanel {
       if (kpi && kpi.better !== 'none' && entries.length > 1) {
         if (index === 0) tr.classList.add('best');
         if (index === entries.length - 1) tr.classList.add('worst');
-      }
-      // Clicking a row loads that configuration back into the live model —
-      // the step from "the table says B is better" to "show me B running".
-      const stored = this.lastCaseValues.get(g.label);
-      if (stored) {
-        tr.style.cursor = 'pointer';
-        tr.title = '点击：把该方案参数载入实时视图';
-        tr.addEventListener('click', () => this.onApply(stored));
       }
       body.append(tr);
     });
@@ -373,5 +421,9 @@ export class ExperimentPanel {
 }
 
 function labelled(text: string, control: HTMLElement): HTMLElement {
-  return el('div', { class: 'field' }, [el('label', {}, [el('span', { text })]), control]);
+  control.id ||= uid('exp');
+  return el('div', { class: 'field' }, [
+    el('div', { class: 'field-head' }, [el('label', { for: control.id, text })]),
+    control,
+  ]);
 }

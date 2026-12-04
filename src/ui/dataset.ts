@@ -28,8 +28,8 @@ export interface DatasetHandlers {
 }
 
 export class DatasetPanel {
+  /** Warnings from the last successful import; failures go to a dialog instead. */
   private issues: DataIssue[] = [];
-  private issuesFatal = false;
   private readonly fileInput: HTMLInputElement;
 
   constructor(
@@ -37,8 +37,11 @@ export class DatasetPanel {
     private readonly getState: () => DatasetState,
     private readonly handlers: DatasetHandlers,
   ) {
-    this.fileInput = el('input', { type: 'file', accept: '.json,application/json' }) as HTMLInputElement;
-    this.fileInput.style.display = 'none';
+    this.fileInput = el('input', {
+      type: 'file',
+      accept: '.json,application/json',
+    }) as HTMLInputElement;
+    this.fileInput.hidden = true;
     this.fileInput.addEventListener('change', () => void this.readFile());
   }
 
@@ -52,10 +55,25 @@ export class DatasetPanel {
   /** Validate case-file text and hand it to the app; also used by tests of the flow. */
   importText(text: string): void {
     const parsed = parseCaseText(text, this.handlers.modules);
+    if (!parsed.ok) {
+      this.reportFailure(parsed.issues);
+      return;
+    }
     this.issues = parsed.issues;
-    this.issuesFatal = !parsed.ok;
-    if (parsed.ok) this.handlers.onImport(parsed);
-    else this.render();
+    this.handlers.onImport(parsed);
+  }
+
+  /**
+   * A rejected file interrupts: nothing was loaded, and the list of what to
+   * fix should not be missed in a side panel. A native modal <dialog> brings
+   * focus handling, Esc and the inert page with it.
+   */
+  private reportFailure(issues: DataIssue[]): void {
+    const dialog = document.querySelector<HTMLDialogElement>('#import-report');
+    const body = dialog?.querySelector('#import-report-body');
+    if (!dialog || !body) return;
+    body.textContent = formatIssues(issues);
+    if (!dialog.open) dialog.showModal();
   }
 
   private exportCase(): void {
@@ -80,7 +98,6 @@ export class DatasetPanel {
   /** Forget import messages (called when the scenario or preset changes). */
   clearIssues(): void {
     this.issues = [];
-    this.issuesFatal = false;
   }
 
   render(): void {
@@ -106,13 +123,24 @@ export class DatasetPanel {
           card.append(
             el('div', { class: 'meta' }, [
               el('b', { text: '链接' }),
-              el('a', { href: meta.url, target: '_blank', rel: 'noopener noreferrer', text: meta.url }),
+              el('a', {
+                href: meta.url,
+                target: '_blank',
+                rel: 'noopener noreferrer',
+                text: meta.url,
+              }),
             ]),
           );
         }
       }
       if (entries.length > 0) {
-        card.append(el('ul', {}, entries.map((text) => el('li', { text }))));
+        card.append(
+          el(
+            'ul',
+            {},
+            entries.map((text) => el('li', { text })),
+          ),
+        );
       }
       if (meta?.derivation) {
         card.append(
@@ -122,8 +150,14 @@ export class DatasetPanel {
       if (meta?.caveats && meta.caveats.length > 0) {
         card.append(
           el('details', { open: true }, [
-            el('summary', { text: `实测与假设的边界（${meta.caveats.length}）` }),
-            el('ul', { class: 'caveats' }, meta.caveats.map((text) => el('li', { text }))),
+            el('summary', {
+              text: `实测与假设的边界（${meta.caveats.length}）`,
+            }),
+            el(
+              'ul',
+              { class: 'caveats' },
+              meta.caveats.map((text) => el('li', { text })),
+            ),
           ]),
         );
       }
@@ -132,18 +166,31 @@ export class DatasetPanel {
       this.root.append(
         el('div', {
           class: 'dataset-card empty',
-          text: '当前为纯参数化方案。可在预设中选择“真实数据案例”，或导入自己的案例文件（JSON）进行推演——格式与生成脚本见 docs/DATA-INTEGRATION.md。',
+          text: '当前为纯参数化方案。可在顶部“方案”中选择真实数据案例，或导入自己的案例文件（JSON）进行推演——格式与生成脚本见 docs/DATA-INTEGRATION.md。',
         }),
       );
     }
 
-    const importBtn = el('button', { text: '导入案例', title: '导入 trafficsim-case/1 格式的 JSON 案例文件' });
+    const importBtn = el('button', {
+      type: 'button',
+      class: 'primary',
+      text: '导入案例',
+      title: '导入 trafficsim-case/1 格式的 JSON 案例文件',
+    });
     importBtn.addEventListener('click', () => this.fileInput.click());
-    const exportBtn = el('button', { text: '导出当前', title: '把当前参数、案例数据与种子导出为案例文件' });
+    const exportBtn = el('button', {
+      type: 'button',
+      text: '导出当前',
+      title: '把当前参数、案例数据与种子导出为案例文件',
+    });
     exportBtn.addEventListener('click', () => this.exportCase());
-    const row = el('div', { class: 'row', style: 'margin-top: 8px' }, [importBtn, exportBtn]);
+    const row = el('div', { class: 'toolbar' }, [importBtn, exportBtn]);
     if (hasData) {
-      const clearBtn = el('button', { text: '清除数据', title: '移除案例数据，保留当前标量参数，回到纯参数化' });
+      const clearBtn = el('button', {
+        type: 'button',
+        text: '清除数据',
+        title: '移除案例数据，保留当前标量参数，回到纯参数化',
+      });
       clearBtn.addEventListener('click', () => this.handlers.onClear());
       row.append(clearBtn);
     }
@@ -152,8 +199,9 @@ export class DatasetPanel {
     if (this.issues.length > 0) {
       this.root.append(
         el('div', {
-          class: this.issuesFatal ? 'dataset-issues error' : 'dataset-issues',
-          text: `${this.issuesFatal ? '导入失败：\n' : '已导入，注意：\n'}${formatIssues(this.issues)}`,
+          class: 'dataset-issues',
+          role: 'status',
+          text: `已导入，注意：\n${formatIssues(this.issues)}`,
         }),
       );
     }
