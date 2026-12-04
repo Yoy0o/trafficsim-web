@@ -1,25 +1,19 @@
 import {
-  DATA_PARAM,
-  type DataIssue,
-  type KpiDef,
-  type ParamData,
-  type ParamDef,
+  LampState,
+  type LampDescriptor,
   type ParamValues,
   type Scenario,
-  type ScenarioModule,
   type SnapshotData,
   type WorldDescriptor,
   bool,
   dataOf,
-  isFiniteNumber,
-  isPlainObject,
   num,
   str,
 } from '../../core/types';
 import { Rng } from '../../core/rng';
 import { round } from '../../core/math';
 import { Histogram, RateMeter, TimeAverage, Welford, bandOf } from '../../core/metrics';
-import { PROFILE_OPTIONS, PoissonSource, resolveProfile, validateProfileData } from '../../core/demand';
+import { PoissonSource, resolveProfile } from '../../core/demand';
 import { FieldAccumulator } from '../../core/field-accumulator';
 import { SnapshotBuilder } from '../../core/snapshot';
 import { LaneOccupancy } from '../../models/lane-network';
@@ -47,8 +41,6 @@ import {
   type Phase,
   type SignalController,
   SignalState,
-  websterCycle,
-  websterSplits,
 } from '../../models/signal';
 import {
   PED_GROUP,
@@ -58,6 +50,8 @@ import {
   movementsForLane,
   type IntersectionGeometry,
 } from './geometry';
+import { armRecord, parseTurns, type ArmShares } from './data';
+import { designPhases } from './timing';
 
 /** Agent kinds in the snapshot stream. */
 const KIND_CAR = 0;
@@ -66,129 +60,17 @@ const KIND_BUS = 2;
 const KIND_PED = 3;
 
 const SAT_FLOW_PER_LANE = 1800 / 3600; // veh/s, HCM base saturation flow
-/**
- * Saturation flow the *simulated* queue actually discharges at over a typical
- * green, veh/s. IDM vehicles leaving a standing queue average ~2.25 s headway
- * (they only reach the 2.0 s steady-state headway after six or seven
- * vehicles), so plans are timed against this, while the analytic Webster
- * cross-check keeps the HCM figure — the gap between the two is the point of
- * reporting both.
- */
-const DISCHARGE_FLOW_PER_LANE = 1600 / 3600;
-/** Longest cycle the automatic timing will produce, s. */
-const MAX_CYCLE = 150;
+// The plan itself is timed against the discharge flow the simulated queue
+// achieves (timing.ts); this HCM figure is kept for the analytic cross-check,
+// and the gap between the two is the point of reporting both.
 const FIELD_CELL = 2;
 const PED_WIDTH = 0.45;
 
-const ARM_KEYS = ['N', 'E', 'S', 'W'] as const;
 /** Order of the per-movement entry queues. */
 const MOVEMENTS: readonly Movement[] = ['L', 'T', 'R'];
 /** Arrivals held outside one entry before further ones are turned away. */
 const ENTRY_QUEUE_CAP = 600;
 
-/**
- * Case data accepted by this pack (all entries optional):
- *
- *   turns   { N: {L, T, R}, E: ..., S: ..., W: ... }
- *           Turning movements per approach, in any consistent unit — only the
- *           ratios within an approach are used; the approach totals stay on
- *           the volN/volE/volS/volW parameters so they remain sweepable.
- *           Replaces the uniform leftShare / rightShare.
- *   peds    { N, E, S, W }  pedestrians per hour on the crosswalk across that
- *           arm (both directions). Replaces the uniform pedRate.
- *   lanes   { N, E, S, W }  approach lanes per arm. Replaces `lanes`.
- *   profile [{t, f}]        measured demand curve, used when profile = custom.
- *
- * Arm N is the approach whose traffic arrives from the north (southbound) —
- * the convention of a turning-movement count sheet.
- */
-interface ArmShares {
-  left: number;
-  right: number;
-}
-
-function armRecord(raw: unknown): (number | undefined)[] | null {
-  if (!isPlainObject(raw)) return null;
-  return ARM_KEYS.map((k) => (isFiniteNumber(raw[k]) ? (raw[k] as number) : undefined));
-}
-
-function parseTurns(raw: unknown): (ArmShares | undefined)[] | null {
-  if (!isPlainObject(raw)) return null;
-  return ARM_KEYS.map((k) => {
-    const row = raw[k];
-    if (!isPlainObject(row)) return undefined;
-    const l = isFiniteNumber(row.L) ? Math.max(0, row.L) : 0;
-    const t = isFiniteNumber(row.T) ? Math.max(0, row.T) : 0;
-    const r = isFiniteNumber(row.R) ? Math.max(0, row.R) : 0;
-    const total = l + t + r;
-    return total > 0 ? { left: l / total, right: r / total } : undefined;
-  });
-}
-
-function validateIntersectionData(data: ParamData): DataIssue[] {
-  const issues: DataIssue[] = [];
-  const known = new Set(['turns', 'peds', 'lanes', 'profile']);
-  for (const key of Object.keys(data)) {
-    if (!known.has(key)) issues.push({ level: 'warn', path: `data.${key}`, message: '交叉口场景不识别该数据项，已忽略' });
-  }
-  if (data.turns !== undefined) {
-    if (!isPlainObject(data.turns)) {
-      issues.push({ level: 'error', path: 'data.turns', message: '应为 { N: {L,T,R}, E: ..., S: ..., W: ... }' });
-    } else {
-      for (const arm of ARM_KEYS) {
-        const row = data.turns[arm];
-        if (row === undefined) {
-          issues.push({ level: 'warn', path: `data.turns.${arm}`, message: '缺少该进口，将回退到统一的左/右转比例' });
-          continue;
-        }
-        if (!isPlainObject(row)) {
-          issues.push({ level: 'error', path: `data.turns.${arm}`, message: '应为 {L, T, R} 三个非负数' });
-          continue;
-        }
-        for (const mv of ['L', 'T', 'R']) {
-          const v = row[mv];
-          if (v !== undefined && (!isFiniteNumber(v) || v < 0)) {
-            issues.push({ level: 'error', path: `data.turns.${arm}.${mv}`, message: '应为非负数' });
-          }
-        }
-        if (['L', 'T', 'R'].every((mv) => !isFiniteNumber(row[mv]) || (row[mv] as number) <= 0)) {
-          issues.push({ level: 'warn', path: `data.turns.${arm}`, message: '三个转向量都为 0，将回退到统一比例' });
-        }
-      }
-    }
-  }
-  for (const key of ['peds', 'lanes'] as const) {
-    const raw = data[key];
-    if (raw === undefined) continue;
-    if (!isPlainObject(raw)) {
-      issues.push({ level: 'error', path: `data.${key}`, message: '应为 { N, E, S, W } 四个数' });
-      continue;
-    }
-    for (const arm of ARM_KEYS) {
-      const v = raw[arm];
-      if (v === undefined) continue;
-      const bad = key === 'lanes' ? !isFiniteNumber(v) || v < 1 || v > 6 : !isFiniteNumber(v) || v < 0;
-      if (bad) {
-        issues.push({
-          level: 'error',
-          path: `data.${key}.${arm}`,
-          message: key === 'lanes' ? '车道数应在 1–6 之间' : '行人量应为非负数（人/小时）',
-        });
-      }
-    }
-  }
-  validateProfileData(data, issues);
-  return issues;
-}
-
-function describeIntersectionData(data: ParamData): string[] {
-  const out: string[] = [];
-  if (isPlainObject(data.turns)) out.push('分进口转向量表（取代统一左/右转比例）');
-  if (isPlainObject(data.peds)) out.push('分横道行人量（取代统一过街行人量）');
-  if (isPlainObject(data.lanes)) out.push('分进口车道数（取代统一车道数）');
-  if (Array.isArray(data.profile)) out.push(`实测需求曲线（${data.profile.length} 个采样点）`);
-  return out;
-}
 
 interface PedAgent {
   id: number;
@@ -218,6 +100,9 @@ export class IntersectionScenario implements Scenario {
   private readonly sources: PoissonSource[] = [];
   private readonly pedSources: PoissonSource[] = [];
   private readonly builder = new SnapshotBuilder(2048);
+  /** Signal heads for the view, and the signal group each one shows. */
+  private lamps: LampDescriptor[] = [];
+  private lampGroups: number[] = [];
   private readonly delayField: FieldAccumulator;
   private readonly riskField: FieldAccumulator;
   private readonly values: ParamValues;
@@ -376,6 +261,8 @@ export class IntersectionScenario implements Scenario {
       this.controller = new FixedTimeController(this.phases, SIGNAL_GROUP_COUNT);
     }
 
+    this.buildLamps();
+
     const b = this.geo.bounds;
     const nx = Math.ceil((b.maxX - b.minX) / FIELD_CELL);
     const ny = Math.ceil((b.maxY - b.minY) / FIELD_CELL);
@@ -384,126 +271,25 @@ export class IntersectionScenario implements Scenario {
   }
 
   // ---------------------------------------------------------------- signals
-  /**
-   * Phase structure. With protected lefts this is the familiar 4-phase plan;
-   * with permissive lefts it collapses to 2 phases and the left turns find
-   * gaps instead. Pedestrian groups run concurrently with the parallel
-   * vehicle phase, which is how a standard two-stage crossing works.
-   */
+  /** Phase plan from the demand parameters; the rules live in timing.ts. */
   private buildPhases(): Phase[] {
-    const yellow = num(this.values, 'yellow', 3);
-    const allRed = num(this.values, 'allRed', 2);
     const minGreen = num(this.values, 'minGreen', 8);
-    const groups: number[][] = this.protectedLeft
-      ? [
-          [VEH_GROUP(0, false), VEH_GROUP(2, false), PED_GROUP(1), PED_GROUP(3)],
-          [VEH_GROUP(0, true), VEH_GROUP(2, true)],
-          [VEH_GROUP(1, false), VEH_GROUP(3, false), PED_GROUP(0), PED_GROUP(2)],
-          [VEH_GROUP(1, true), VEH_GROUP(3, true)],
-        ]
-      : [
-          [VEH_GROUP(0, false), VEH_GROUP(2, false), PED_GROUP(1), PED_GROUP(3)],
-          [VEH_GROUP(1, false), VEH_GROUP(3, false), PED_GROUP(0), PED_GROUP(2)],
-        ];
-
-    const ratios = this.criticalRatios(groups);
-    const lostTime = groups.length * (yellow + allRed);
-    const mode = str(this.values, 'cycleMode', 'webster');
-    const cycle =
-      mode === 'manual' ? num(this.values, 'cycleLength', 90) : websterCycle(lostTime, ratios);
-    const splits = websterSplits(cycle, lostTime, ratios);
-    // Minimum pedestrian green: crossing length / walking speed + start-up.
-    const pedMin = Math.max(
+    return designPhases({
+      volumes: this.volumes,
+      leftShares: this.shares.map((s) => s.left),
+      lanes: this.geo.approaches.map((a) => a.length),
+      designFactor: this.designFactor,
+      protectedLeft: this.protectedLeft,
+      yellow: num(this.values, 'yellow', 3),
+      allRed: num(this.values, 'allRed', 2),
       minGreen,
-      this.geo.crosswalks[0].length / Math.max(0.8, num(this.values, 'pedSpeed', 1.25)) + 5,
-    );
-    const mins = groups.map((g) => (g.some((x) => x >= 8) ? pedMin : minGreen));
-    let greens = splits.map((split, i) => Math.max(mins[i], Math.round(split)));
-    if (mode !== 'manual') {
-      // Two corrections to the textbook split, both found by loading measured
-      // turning counts onto a four-lane junction:
-      //
-      // 1. A pedestrian minimum stretches the cycle beyond the Webster
-      //    optimum. Phases not bound by a minimum must grow with it, or their
-      //    share of the cycle — and their capacity — quietly shrinks.
-      // 2. Webster treats displayed green as effective green. The simulated
-      //    queue does not: the first vehicles discharge at ~3 s headways and
-      //    nobody enters on yellow from a standing start, so a phase needs
-      //    about START_LOSS seconds before it serves at saturation flow. On a
-      //    9 s protected left that is the difference between 5 vehicles per
-      //    cycle on paper and 3 in the model.
-      //
-      // Grow every phase until its critical movement fits at the target
-      // degree of saturation, at the cycle length that actually results.
-      const TARGET_X = 0.85;
-      const START_LOSS = 3;
-      for (let iter = 0; iter < 60; iter++) {
-        const cycleNow = lostTime + greens.reduce((a, b) => a + b, 0);
-        const next = greens.map((g, i) =>
-          ratios[i] > 0 ? Math.min(90, Math.max(g, START_LOSS + (ratios[i] * cycleNow) / TARGET_X)) : g,
-        );
-        const moved = next.some((g, i) => g - greens[i] > 0.05);
-        greens = next;
-        if (!moved) break;
-      }
-      // Over-saturated demand has no finite answer; hold the cycle at a
-      // practical maximum and shrink the discretionary green proportionally.
-      const total = lostTime + greens.reduce((a, b) => a + b, 0);
-      if (total > MAX_CYCLE) {
-        const minSum = mins.reduce((a, b) => a + b, 0);
-        const scale = Math.max(0, (MAX_CYCLE - lostTime - minSum) / Math.max(1e-6, total - lostTime - minSum));
-        greens = greens.map((g, i) => mins[i] + (g - mins[i]) * scale);
-      }
-      greens = greens.map((g) => Math.ceil(g - 1e-6));
-    }
-    return groups.map((g, i) => {
-      const servesPed = g.some((x) => x >= 8);
-      const green = greens[i];
-      return {
-        id: i,
-        label: `P${i + 1}`,
-        groups: g,
-        green,
-        minGreen: servesPed ? pedMin : minGreen,
-        maxGreen: Math.max(green, Math.round(green * 2.0)),
-        yellow,
-        allRed,
-      };
-    });
-  }
-
-  /**
-   * Critical flow ratio (v/s) per phase, from the demand parameters.
-   *
-   * Flows are per *lane group*, not per movement: a shared through+right lane
-   * carries both, and drivers balance across the lanes of a group, so the
-   * critical lane of the through phase sees (through + right) / lanes — rating
-   * it on the through volume alone undersizes the phase by the right-turn share.
-   */
-  private criticalRatios(groups: number[][]): number[] {
-    const groupFlow = (arm: number, leftGroup: boolean): number => {
-      const lanes = this.geo.approaches[arm].length;
-      const { left } = this.shares[arm];
-      const volume = (this.volumes[arm] * this.designFactor) / 3600;
-      const serving = (wanted: Movement[]): number =>
-        Math.max(
-          1,
-          this.geo.approaches[arm].filter((_, i) =>
-            movementsForLane(i, lanes).some((mv) => wanted.includes(mv as Movement)),
-          ).length,
-        );
-      if (leftGroup) return (volume * left) / serving(['L']);
-      // Permissive lefts discharge with the through phase, from every lane.
-      if (!this.protectedLeft) return volume / lanes;
-      return (volume * (1 - left)) / serving(['T', 'R']);
-    };
-    return groups.map((g) => {
-      let crit = 0;
-      for (const grp of g) {
-        if (grp >= 8) continue;
-        crit = Math.max(crit, groupFlow(Math.floor(grp / 2), grp % 2 === 1) / DISCHARGE_FLOW_PER_LANE);
-      }
-      return crit;
+      // Minimum pedestrian green: crossing length / walking speed + start-up.
+      pedMinGreen: Math.max(
+        minGreen,
+        this.geo.crosswalks[0].length / Math.max(0.8, num(this.values, 'pedSpeed', 1.25)) + 5,
+      ),
+      manualCycle:
+        str(this.values, 'cycleMode', 'webster') === 'manual' ? num(this.values, 'cycleLength', 90) : undefined,
     });
   }
 
@@ -1036,21 +822,72 @@ export class IntersectionScenario implements Scenario {
   }
 
   // --------------------------------------------------------------- reporting
+  /**
+   * Signal heads as the view draws them: one per vehicle group at its stop
+   * line (with the strip of lanes it controls), and one at each end of every
+   * crosswalk, facing the people waiting on the far side.
+   */
+  private buildLamps(): void {
+    this.lamps = [];
+    this.lampGroups = [];
+    const net = this.geo.net;
+    for (const head of this.geo.signalHeads) {
+      const arm = Math.floor(head.group / 2);
+      const left = head.group % 2 === 1;
+      const lanes = this.geo.approaches[arm];
+      // Lanes this head governs. Without a protected phase the one head covers them all.
+      const governed = lanes.filter((_, i) => {
+        if (!this.protectedLeft) return true;
+        const moves = movementsForLane(i, lanes.length);
+        return left ? moves.includes('L') : moves.includes('T') || moves.includes('R');
+      });
+      const first = net.lanes[governed[0] ?? lanes[0]];
+      const n = first.points.length;
+      const dx = first.points[n - 2] - first.points[n - 4];
+      const dy = first.points[n - 1] - first.points[n - 3];
+      const len = Math.hypot(dx, dy) || 1;
+      const ux = dx / len;
+      const uy = dy / len;
+      // Stop-line strip: from the outer edge of the first governed lane to that of the last.
+      let lo = Infinity;
+      let hi = -Infinity;
+      for (const id of governed) {
+        const pts = net.lanes[id].points;
+        const across = pts[pts.length - 2] * -uy + pts[pts.length - 1] * ux;
+        lo = Math.min(lo, across - net.lanes[id].width / 2);
+        hi = Math.max(hi, across + net.lanes[id].width / 2);
+      }
+      const ex = first.points[n - 2];
+      const ey = first.points[n - 1];
+      // Just upstream of the lane end, clear of the crosswalk paint; on a
+      // shared lane the left-turn strip sits behind the through one.
+      const along = ex * ux + ey * uy - (left ? 1.25 : 0.5);
+      this.lamps.push({
+        id: `signal-${head.group}`,
+        x: head.x,
+        y: head.y,
+        z: 0,
+        heading: Math.atan2(-uy, -ux),
+        kind: left ? 'arrow-signal' : 'vehicle-signal',
+        span: [along * ux - lo * uy, along * uy + lo * ux, along * ux - hi * uy, along * uy + hi * ux],
+      });
+      this.lampGroups.push(head.group);
+    }
+    for (const xw of this.geo.crosswalks) {
+      const ux = (xw.bx - xw.ax) / xw.length;
+      const uy = (xw.by - xw.ay) / xw.length;
+      this.lamps.push(
+        { id: `ped-${xw.arm}-a`, x: xw.ax - ux * 0.9, y: xw.ay - uy * 0.9, z: 0, heading: Math.atan2(uy, ux), kind: 'ped-signal' },
+        { id: `ped-${xw.arm}-b`, x: xw.bx + ux * 0.9, y: xw.by + uy * 0.9, z: 0, heading: Math.atan2(-uy, -ux), kind: 'ped-signal' },
+      );
+      this.lampGroups.push(xw.group, xw.group);
+    }
+  }
+
   world(): WorldDescriptor {
     const b = this.geo.bounds;
-    const markers = [...this.geo.markers];
-    for (const h of this.geo.signalHeads) {
-      markers.push({
-        id: `sig-${h.group}`,
-        x: h.x,
-        y: h.y,
-        z: 0,
-        kind: 'signal',
-        label: `相位组 ${h.group}`,
-        color: 0x94a3b8,
-        size: 0.45,
-      });
-    }
+    // Signals are drawn as lamps (with live state), not as static discs.
+    const markers = this.geo.markers.filter((m) => m.kind !== 'signal');
     return {
       scenarioId: 'intersection',
       bounds: b,
@@ -1089,9 +926,10 @@ export class IntersectionScenario implements Scenario {
       agentKinds: [
         { id: KIND_CAR, label: '小汽车', shape: 'car', size: [1.85, 4.6, 1.5], color: 0x60a5fa, capacity: 900 },
         { id: KIND_TRUCK, label: '货车', shape: 'truck', size: [2.5, 11.5, 3.2], color: 0xfbbf24, capacity: 150 },
-        { id: KIND_BUS, label: '公交', shape: 'truck', size: [2.55, 12, 3.1], color: 0x34d399, capacity: 100 },
+        { id: KIND_BUS, label: '公交', shape: 'bus', size: [2.55, 12, 3.1], color: 0x34d399, capacity: 100 },
         { id: KIND_PED, label: '行人', shape: 'person', size: [PED_WIDTH, PED_WIDTH, 1.7], color: 0xf472b6, capacity: 600 },
       ],
+      lamps: this.lamps,
       notes: [
         '几何为程序化生成的四路交叉口；车道数、流量、转向与行人量可由案例数据给定（见 docs/DATA-INTEGRATION.md）',
         '跟驰 IDM、换道 MOBIL、间隙接受按 HCM 临界间隙，信号配时按 Webster 法',
@@ -1119,6 +957,12 @@ export class IntersectionScenario implements Scenario {
       const x = xw.ax + ux * s - uy * ped.lateral;
       const y = xw.ay + uy * s + ux * ped.lateral;
       b.add(1_000_000 + ped.id, x, y, 0, Math.atan2(uy * ped.dir, ux * ped.dir), ped.v, KIND_PED, ped.state);
+    }
+    for (let i = 0; i < this.lampGroups.length; i++) {
+      const sig = this.controller.state(this.lampGroups[i]);
+      // A pedestrian head has no amber: anything but green means "do not start".
+      const amber = this.lamps[i].kind === 'ped-signal' ? LampState.Red : LampState.Amber;
+      b.lamp(i, sig === SignalState.Green ? LampState.Green : sig === SignalState.Yellow ? amber : LampState.Red);
     }
     b.field('delay', this.delayField.snapshot());
     b.field('risk', this.riskField.snapshot());
@@ -1195,168 +1039,3 @@ export class IntersectionScenario implements Scenario {
 }
 
 type Movement = 'L' | 'T' | 'R';
-
-const params: ParamDef[] = [
-  // 几何
-  { key: 'lanes', label: '每进口车道数', group: '几何', type: 'number', min: 1, max: 4, step: 1, unit: '条', supersededBy: 'lanes' },
-  { key: 'approachLength', label: '进口道长度', group: '几何', type: 'number', min: 60, max: 300, step: 10, unit: 'm' },
-  { key: 'laneWidth', label: '车道宽度', group: '几何', type: 'number', min: 2.8, max: 4, step: 0.1, unit: 'm' },
-  { key: 'speedLimit', label: '限速', group: '几何', type: 'number', min: 20, max: 80, step: 5, unit: 'km/h' },
-  // 需求
-  { key: 'volN', label: '北进口流量', group: '需求', type: 'number', min: 0, max: 2400, step: 50, unit: 'veh/h' },
-  { key: 'volE', label: '东进口流量', group: '需求', type: 'number', min: 0, max: 2400, step: 50, unit: 'veh/h' },
-  { key: 'volS', label: '南进口流量', group: '需求', type: 'number', min: 0, max: 2400, step: 50, unit: 'veh/h' },
-  { key: 'volW', label: '西进口流量', group: '需求', type: 'number', min: 0, max: 2400, step: 50, unit: 'veh/h' },
-  { key: 'leftShare', label: '左转比例', group: '需求', type: 'number', min: 0, max: 45, step: 1, unit: '%', supersededBy: 'turns' },
-  { key: 'rightShare', label: '右转比例', group: '需求', type: 'number', min: 0, max: 45, step: 1, unit: '%', supersededBy: 'turns' },
-  { key: 'truckShare', label: '货车比例', group: '需求', type: 'number', min: 0, max: 30, step: 1, unit: '%' },
-  { key: 'busShare', label: '公交比例', group: '需求', type: 'number', min: 0, max: 15, step: 1, unit: '%' },
-  { key: 'pedRate', label: '单侧过街行人', group: '需求', type: 'number', min: 0, max: 1500, step: 25, unit: 'ped/h', supersededBy: 'peds' },
-  {
-    key: 'profile',
-    label: '需求时变曲线',
-    group: '需求',
-    type: 'enum',
-    options: PROFILE_OPTIONS,
-    sweepable: false,
-  },
-  // 信号
-  {
-    key: 'control',
-    label: '控制方式',
-    group: '信号控制',
-    type: 'enum',
-    options: [
-      { value: 'fixed', label: '定时（Webster 配时）' },
-      { value: 'actuated', label: '感应（gap-out/max-out）' },
-      { value: 'maxpressure', label: '自适应（Max-Pressure）' },
-    ],
-    sweepable: false,
-  },
-  { key: 'protectedLeft', label: '左转保护相位', group: '信号控制', type: 'bool' },
-  { key: 'rightTurnOnRed', label: '允许红灯右转', group: '信号控制', type: 'bool' },
-  {
-    key: 'cycleMode',
-    label: '周期来源',
-    group: '信号控制',
-    type: 'enum',
-    options: [
-      { value: 'webster', label: 'Webster 最优周期' },
-      { value: 'manual', label: '手动指定' },
-    ],
-    sweepable: false,
-  },
-  { key: 'cycleLength', label: '周期（手动）', group: '信号控制', type: 'number', min: 40, max: 180, step: 5, unit: 's' },
-  { key: 'minGreen', label: '最短绿灯', group: '信号控制', type: 'number', min: 5, max: 30, step: 1, unit: 's' },
-  { key: 'yellow', label: '黄灯', group: '信号控制', type: 'number', min: 2, max: 5, step: 0.5, unit: 's' },
-  { key: 'allRed', label: '全红清空', group: '信号控制', type: 'number', min: 0, max: 5, step: 0.5, unit: 's' },
-  { key: 'gapOut', label: '感应控制放行间隙', group: '信号控制', type: 'number', min: 1.5, max: 6, step: 0.5, unit: 's' },
-  // 行为
-  { key: 'idmT', label: '期望车头时距 T', group: '驾驶行为', type: 'number', min: 0.6, max: 2.5, step: 0.1, unit: 's' },
-  { key: 'idmA', label: '最大加速度 a', group: '驾驶行为', type: 'number', min: 0.6, max: 3, step: 0.1, unit: 'm/s²' },
-  { key: 'idmB', label: '舒适减速度 b', group: '驾驶行为', type: 'number', min: 1, max: 4, step: 0.1, unit: 'm/s²' },
-  { key: 'idmS0', label: '最小静止间距 s₀', group: '驾驶行为', type: 'number', min: 1, max: 4, step: 0.1, unit: 'm' },
-  { key: 'criticalGapLeft', label: '左转临界间隙', group: '驾驶行为', type: 'number', min: 3, max: 8, step: 0.1, unit: 's' },
-  { key: 'pedSpeed', label: '行人步速', group: '驾驶行为', type: 'number', min: 0.8, max: 1.8, step: 0.05, unit: 'm/s' },
-  // 运行
-  { key: 'warmup', label: '预热时间（不计入指标）', group: '运行', type: 'number', min: 0, max: 900, step: 30, unit: 's' },
-  { key: 'horizon', label: '仿真时长', group: '运行', type: 'number', min: 600, max: 7200, step: 300, unit: 's', sweepable: false },
-  DATA_PARAM,
-];
-
-const defaults: ParamValues = {
-  data: {},
-  lanes: 3,
-  approachLength: 140,
-  laneWidth: 3.3,
-  speedLimit: 50,
-  volN: 900,
-  volE: 650,
-  volS: 900,
-  volW: 650,
-  leftShare: 18,
-  rightShare: 14,
-  truckShare: 4,
-  busShare: 2,
-  pedRate: 300,
-  profile: 'flat',
-  control: 'fixed',
-  protectedLeft: true,
-  rightTurnOnRed: true,
-  cycleMode: 'webster',
-  cycleLength: 90,
-  minGreen: 8,
-  yellow: 3,
-  allRed: 2,
-  gapOut: 3,
-  idmT: 1.2,
-  idmA: 1.4,
-  idmB: 2,
-  idmS0: 2,
-  criticalGapLeft: CRITICAL_GAP.majorLeft,
-  pedSpeed: 1.25,
-  warmup: 300,
-  horizon: 3600,
-};
-
-const kpis: KpiDef[] = [
-  {
-    key: 'delayMean',
-    label: '平均控制延误',
-    unit: 's/veh',
-    better: 'lower',
-    decimals: 1,
-    headline: true,
-    bands: HCM_LOS_BANDS.map((b) => ({ max: b.max, label: `LOS ${b.label}`, color: b.color })),
-  },
-  { key: 'throughput', label: '通过量', unit: 'veh/h', better: 'higher', decimals: 0, headline: true },
-  { key: 'queueP95', label: '95% 排队长度', unit: 'm', better: 'lower', decimals: 0, headline: true },
-  { key: 'stops', label: '人均停车次数', unit: '次/veh', better: 'lower', decimals: 2 },
-  { key: 'pedDelay', label: '行人平均等待', unit: 's', better: 'lower', decimals: 1, headline: true },
-  { key: 'conflicts', label: '冲突事件（PET<1.5s）', unit: '次', better: 'lower', decimals: 0 },
-  { key: 'co2', label: 'CO₂ 排放', unit: 'kg', better: 'lower', decimals: 1 },
-  { key: 'delayWebster', label: 'Webster 解析延误（校核）', unit: 's/veh', better: 'none', decimals: 1 },
-  { key: 'vehicles', label: '在场车辆', unit: 'veh', better: 'none', decimals: 0 },
-];
-
-export const intersectionModule: ScenarioModule = {
-  id: 'intersection',
-  name: '道路交叉口 · 人车通行',
-  blurb:
-    '四路信号交叉口的人车混行推演：IDM 跟驰 + HCM 间隙接受 + Webster/感应/Max-Pressure 三种控制，输出 HCM 控制延误、排队、冲突与排放。',
-  horizon: 3600,
-  params,
-  defaults,
-  kpis,
-  validateData: validateIntersectionData,
-  describeData: describeIntersectionData,
-  presets: [
-    { id: 'base', label: '基准：主次干路平峰', values: { ...defaults } },
-    {
-      id: 'ampeak',
-      label: '早高峰：主路拥堵',
-      note: '南北向 1500 veh/h，双峰需求曲线',
-      values: { ...defaults, volN: 1500, volS: 1450, volE: 700, volW: 680, profile: 'am-peak', control: 'actuated' },
-    },
-    {
-      id: 'oversat',
-      label: '过饱和：验证溢出与锁死',
-      note: '四向 1600 veh/h，定时控制',
-      values: { ...defaults, volN: 1600, volE: 1600, volS: 1600, volW: 1600, cycleMode: 'manual', cycleLength: 120 },
-    },
-    {
-      id: 'pedheavy',
-      label: '行人密集：商圈路口',
-      note: '每侧 1200 ped/h，允许红灯右转',
-      values: { ...defaults, pedRate: 1200, volN: 700, volE: 700, volS: 700, volW: 700, protectedLeft: false },
-    },
-    {
-      id: 'adaptive',
-      label: '自适应对照：Max-Pressure',
-      values: { ...defaults, control: 'maxpressure', volN: 1300, volS: 1250, volE: 820, volW: 760 },
-    },
-  ],
-  create(values, seed) {
-    return new IntersectionScenario({ ...defaults, ...values }, seed);
-  },
-};

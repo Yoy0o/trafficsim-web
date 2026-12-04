@@ -1,40 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { SCENARIOS, createScenario, getScenario, presetValues } from '../src/scenarios';
-import { hashNumbers } from '../src/core/rng';
-import { POSE_STRIDE, type ParamValues, type Scenario, type SnapshotData } from '../src/core/types';
-
-/** Run a scenario for `seconds` of simulated time and return the summary. */
-function run(id: string, values: ParamValues, seed: number, seconds: number): Record<string, number> {
-  const sim = createScenario(id, values, seed);
-  const steps = Math.round(seconds / sim.dt);
-  for (let i = 0; i < steps; i++) sim.step();
-  return sim.summary();
-}
-
-function fingerprint(summary: Record<string, number>): number {
-  return hashNumbers(
-    Object.keys(summary)
-      .sort()
-      .map((k) => summary[k]),
-  );
-}
-
-/** Minimum centre-to-centre distance between agents in a snapshot. */
-function minSeparation(snap: SnapshotData, kind?: number): number {
-  let min = Infinity;
-  for (let i = 0; i < snap.count; i++) {
-    if (kind !== undefined && snap.attr[i * 2] !== kind) continue;
-    for (let j = i + 1; j < snap.count; j++) {
-      if (kind !== undefined && snap.attr[j * 2] !== kind) continue;
-      const dz = Math.abs(snap.pose[i * POSE_STRIDE + 2] - snap.pose[j * POSE_STRIDE + 2]);
-      if (dz > 1) continue; // different floors never interact
-      const dx = snap.pose[i * POSE_STRIDE] - snap.pose[j * POSE_STRIDE];
-      const dy = snap.pose[i * POSE_STRIDE + 1] - snap.pose[j * POSE_STRIDE + 1];
-      min = Math.min(min, Math.hypot(dx, dy));
-    }
-  }
-  return min;
-}
+import { fingerprint, minSeparation, run } from './helpers';
+import { SCENARIOS, createScenario, getScenario, presetValues, presetsOf } from '../src/scenarios';
+import { POSE_STRIDE, type Scenario } from '../src/core/types';
 
 describe('scenario registry', () => {
   it('exposes three packs with unique ids', () => {
@@ -67,7 +34,7 @@ describe('scenario registry', () => {
 
   it('keeps every preset inside the declared parameter domain', () => {
     for (const mod of SCENARIOS) {
-      for (const preset of mod.presets) {
+      for (const preset of presetsOf(mod.id)) {
         const values = presetValues(mod.id, preset.id);
         for (const p of mod.params) {
           const v = values[p.key];
@@ -217,6 +184,27 @@ describe('building', () => {
     expect(summary.walkTime).toBeGreaterThan(5);
     expect(summary.density95).toBeGreaterThan(0);
     expect(summary.density95).toBeLessThan(5.4); // below jam density
+  });
+
+  it('opens every unit onto the corridor, anchor stores through two doorways', () => {
+    // One doorway cannot carry an anchor store's two-way traffic at weekend
+    // load (see tests/bottleneck.test.ts for what the walking model passes).
+    const sim = createScenario('building', mod.defaults, 1) as unknown as {
+      layout: {
+        zones: { label: string; level: number; doors?: [number, number][] }[];
+        grids: { isBlockedAt(x: number, y: number): boolean }[];
+      };
+    };
+    const units = sim.layout.zones.filter((z) => z.doors);
+    expect(units.length).toBeGreaterThan(8);
+    for (const zone of units) {
+      const doors = zone.doors!;
+      expect(doors.length, zone.label).toBe(zone.label.includes('主力店') ? 2 : 1);
+      // Each doorway is a real gap in the shopfront wall.
+      for (const [x, y] of doors) expect(sim.layout.grids[zone.level].isBlockedAt(x, y), zone.label).toBe(false);
+      // Two entrances far enough apart to split the traffic, not one wide gap.
+      if (doors.length === 2) expect(Math.abs(doors[0][0] - doors[1][0])).toBeGreaterThan(6);
+    }
   });
 
   it('builds a queue at a starved security bank, and relieves it with lanes', () => {

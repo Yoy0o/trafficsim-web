@@ -33,10 +33,10 @@ export interface Zone {
   /** Mean dwell time multiplier. */
   dwellScale: number;
   /**
-   * Centre of the unit's doorway, when it has one. Visitors keep walking past
-   * it before they start to dwell, and nobody stands in its apron.
+   * Centres of the unit's doorways, when it has any. Visitors keep walking
+   * past them before they start to dwell, and nobody stands in their aprons.
    */
-  door?: [number, number];
+  doors?: [number, number][];
   /**
    * Visitors leave the model when their dwell here ends (they board a train,
    * pass a ticket line). Only set by imported floor plans.
@@ -180,23 +180,21 @@ export function buildBuilding(opts: BuildingOptions): BuildingLayout {
             role: 'wall',
           });
         }
-        // Shopfront wall with a door gap in the middle.
+        // Shopfront wall with its doorways. An anchor store opens onto the
+        // corridor through two entrances, as a 20 m frontage does in practice,
+        // which also halves the two-way traffic each doorway carries — the
+        // walking model's weak side (docs/VALIDATION.md 7.1).
         const frontY = side === 0 ? roomY + depth - WALL : roomY;
-        const doorW = Math.min(4, unitW * 0.4);
-        const doorX = x0 + unitW / 2 - doorW / 2;
-        stampWall(grid, x0, frontY, unitW, WALL);
-        carve(grid, doorX, frontY, doorW, WALL);
-        blocks.push(
-          { ring: rectRing(x0, frontY, doorX - x0, WALL), z, height: 3, color: 0x3b4758, role: 'shopfront' },
-          {
-            ring: rectRing(doorX + doorW, frontY, x0 + unitW - doorX - doorW, WALL),
-            z,
-            height: 3,
-            color: 0x3b4758,
-            role: 'shopfront',
-          },
-        );
         const anchor = k % 4 === 0;
+        const doorW = Math.min(4, unitW * (anchor ? 0.2 : 0.4));
+        const doorXs = (anchor ? [0.27, 0.73] : [0.5]).map((f) => x0 + unitW * f - doorW / 2);
+        stampWall(grid, x0, frontY, unitW, WALL);
+        let wallFrom = x0;
+        for (const doorX of [...doorXs, x0 + unitW]) {
+          if (doorX < x0 + unitW) carve(grid, doorX, frontY, doorW, WALL);
+          blocks.push({ ring: rectRing(wallFrom, frontY, doorX - wallFrom, WALL), z, height: 3, color: 0x3b4758, role: 'shopfront' });
+          wallFrom = doorX + doorW;
+        }
         zones.push({
           id: zoneId++,
           label: `${level === 0 ? 'L1' : 'L2'}-${side === 0 ? '南' : '北'}${k + 1}${anchor ? ' 主力店' : ''}`,
@@ -206,7 +204,7 @@ export function buildBuilding(opts: BuildingOptions): BuildingLayout {
           rect: [x0, roomY, unitW, depth],
           weight: anchor ? 2.6 : 1,
           dwellScale: anchor ? 1.8 : 1,
-          door: [doorX + doorW / 2, frontY + WALL / 2],
+          doors: doorXs.map((doorX) => [doorX + doorW / 2, frontY + WALL / 2]),
         });
         blocks.push({
           ring: rectRing(x0 + 0.3, roomY + 0.3, unitW - 0.6, depth - 0.6),

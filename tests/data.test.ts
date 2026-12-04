@@ -1,37 +1,16 @@
 import { describe, expect, it } from 'vitest';
-import { SCENARIOS, createScenario, getScenario } from '../src/scenarios';
+import { minSeparation, run } from './helpers';
+import { Catalog, SCENARIOS, createScenario, getScenario, presetsOf } from '../src/scenarios';
 import { BUILTIN_CASES } from '../src/cases';
 import { CASE_FORMAT, buildCaseFile, isSuperseded, parseCase, parseCaseText } from '../src/core/casefile';
 import { PoissonSource, profileFromCounts, profileMean, resolveProfile } from '../src/core/demand';
 import { Rng } from '../src/core/rng';
-import { POSE_STRIDE, dataOf, type ParamValues, type SnapshotData } from '../src/core/types';
+import { POSE_STRIDE, dataOf, type ParamValues } from '../src/core/types';
 import { buildIntersection } from '../src/scenarios/intersection/geometry';
 import { applyPickCurve, parsePickCurve, type PickPoint } from '../src/scenarios/warehouse/layout';
 import { buildWarehouseFromMap, parseGridMap } from '../src/scenarios/warehouse/map-layout';
 import { buildFromPlan, parseFloorPlan } from '../src/scenarios/building/plan';
 import stationPlan from '../examples/data/station-concourse.plan.json';
-
-function run(id: string, values: ParamValues, seed: number, seconds: number): Record<string, number> {
-  const sim = createScenario(id, values, seed);
-  const steps = Math.round(seconds / sim.dt);
-  for (let i = 0; i < steps; i++) sim.step();
-  return sim.summary();
-}
-
-function minSeparation(snap: SnapshotData, kind?: number): number {
-  let min = Infinity;
-  for (let i = 0; i < snap.count; i++) {
-    if (kind !== undefined && snap.attr[i * 2] !== kind) continue;
-    for (let j = i + 1; j < snap.count; j++) {
-      if (kind !== undefined && snap.attr[j * 2] !== kind) continue;
-      if (Math.abs(snap.pose[i * POSE_STRIDE + 2] - snap.pose[j * POSE_STRIDE + 2]) > 1) continue;
-      const dx = snap.pose[i * POSE_STRIDE] - snap.pose[j * POSE_STRIDE];
-      const dy = snap.pose[i * POSE_STRIDE + 1] - snap.pose[j * POSE_STRIDE + 1];
-      min = Math.min(min, Math.hypot(dx, dy));
-    }
-  }
-  return min;
-}
 
 const minimalCase = (extra: Record<string, unknown> = {}): Record<string, unknown> => ({
   format: CASE_FORMAT,
@@ -92,7 +71,7 @@ describe('case files', () => {
 
   it('round-trips through export: same values, same data, same result', () => {
     const mod = getScenario('intersection');
-    const source = mod.presets.find((p) => p.id === 'toronto-bay-dundas-pm')!;
+    const source = presetsOf(mod.id).find((p) => p.id === 'toronto-bay-dundas-pm')!;
     const doc = buildCaseFile(mod, source.values, { id: 'rt', label: '往返', meta: source.meta!, seed: 7 });
     // Only what differs from the defaults is written.
     expect(doc.values!.idmT).toBeUndefined();
@@ -137,7 +116,7 @@ describe('built-in real-data cases', () => {
   it('registers nine cases with provenance, three per pack', () => {
     expect(BUILTIN_CASES.length).toBe(9);
     for (const mod of SCENARIOS) {
-      const cases = mod.presets.filter((p) => p.kind === 'data');
+      const cases = presetsOf(mod.id).filter((p) => p.kind === 'data');
       expect(cases.length, `${mod.id} data cases`).toBe(3);
       for (const preset of cases) {
         expect(preset.meta?.source.length, `${preset.id} source`).toBeGreaterThan(10);
@@ -147,13 +126,13 @@ describe('built-in real-data cases', () => {
         expect(mod.describeData!(dataOf(preset.values)).length).toBeGreaterThan(0);
       }
       // Hand-set presets stay labelled as such.
-      expect(mod.presets.filter((p) => p.kind === 'synthetic').length).toBe(5);
+      expect(presetsOf(mod.id).filter((p) => p.kind === 'synthetic').length).toBe(5);
     }
   });
 
   it('builds and steps every case, reporting finite KPIs inside its bounds', () => {
     for (const mod of SCENARIOS) {
-      for (const preset of mod.presets.filter((p) => p.kind === 'data')) {
+      for (const preset of presetsOf(mod.id).filter((p) => p.kind === 'data')) {
         const sim = mod.create(preset.values, 3);
         const world = sim.world();
         for (let i = 0; i < 150; i++) sim.step();
@@ -177,7 +156,7 @@ describe('built-in real-data cases', () => {
 
   it('greys out exactly the controls a case replaces', () => {
     const mod = getScenario('intersection');
-    const withData = mod.presets.find((p) => p.id === 'toronto-kennedy-finch-am')!.values;
+    const withData = presetsOf(mod.id).find((p) => p.id === 'toronto-kennedy-finch-am')!.values;
     const superseded = (values: ParamValues): string[] =>
       mod.params.filter((p) => isSuperseded(p.supersededBy, values)).map((p) => p.key);
     expect(superseded(withData).sort()).toEqual(['leftShare', 'pedRate', 'rightShare']);
@@ -264,7 +243,7 @@ describe('intersection data', () => {
   });
 
   it('serves the measured volume of the Kennedy / Finch count', () => {
-    const preset = mod.presets.find((p) => p.id === 'toronto-kennedy-finch-am')!;
+    const preset = presetsOf(mod.id).find((p) => p.id === 'toronto-kennedy-finch-am')!;
     const s = run('intersection', preset.values, 20261125, 7200);
     const observed = preset.observed!.throughput;
     // The count is served volume; the model must carry it (±6 %) without a
@@ -332,7 +311,7 @@ describe('warehouse data', () => {
     // Two stations, six robots, measured order profile. Waiting robots used to
     // ring the station cell, the robot on it could never leave, and the whole
     // fleet stopped for good about 19 minutes in (68 orders completed, ever).
-    const preset = mod.presets.find((p) => p.id === 'uci-online-retail-mean-day')!;
+    const preset = presetsOf(mod.id).find((p) => p.id === 'uci-online-retail-mean-day')!;
     const s = run('warehouse', { ...preset.values, robots: 6 }, 20261125, 3600);
     expect(s.completed).toBeGreaterThan(170);
     expect(s.backlog).toBeLessThan(30);
@@ -342,7 +321,7 @@ describe('warehouse data', () => {
     // Sixteen robots, two stations, 95th-percentile demand. Without a cap on
     // robots committed per station the whole fleet piled up around one
     // station and froze (59 orders completed in the first hour, then none).
-    const preset = mod.presets.find((p) => p.id === 'uci-online-retail-p95-day')!;
+    const preset = presetsOf(mod.id).find((p) => p.id === 'uci-online-retail-p95-day')!;
     const s = run('warehouse', { ...preset.values, robots: 16 }, 20261125, 3600);
     expect(s.completed).toBeGreaterThan(250);
   });
@@ -472,5 +451,43 @@ describe('building data', () => {
     // All 3000 P/h through one two-lane bank (capacity 1200 P/h) queues far
     // more than the same demand split over two.
     expect(skewed.secQueue).toBeGreaterThan(even.secQueue * 1.5);
+  });
+});
+
+describe('preset catalog', () => {
+  const mod = getScenario('intersection');
+  const source = presetsOf(mod.id).find((p) => p.id === 'toronto-bay-dundas-pm')!;
+
+  it('leaves the scenario modules untouched', () => {
+    // Modules ship five what-if presets each; cases live in the catalog only.
+    for (const m of SCENARIOS) {
+      expect(m.presets.length, m.id).toBe(5);
+      expect(m.presets.some((p) => p.kind === 'data')).toBe(false);
+    }
+  });
+
+  it('keeps imported cases in the catalog they were added to', () => {
+    const own = new Catalog(SCENARIOS);
+    expect(own.presets(mod.id).length).toBe(5);
+    own.add(mod.id, { ...source, id: 'my-junction', label: '我的路口' });
+    expect(own.find(mod.id, 'my-junction')?.label).toBe('我的路口');
+    // The application catalog — and any other — never sees it.
+    expect(presetsOf(mod.id).some((p) => p.id === 'my-junction')).toBe(false);
+    expect(new Catalog(SCENARIOS).find(mod.id, 'my-junction')).toBeUndefined();
+  });
+
+  it('replaces a case re-imported under the same id', () => {
+    const own = new Catalog(SCENARIOS);
+    own.add(mod.id, { ...source, id: 'my-junction', label: '第一版' });
+    own.add(mod.id, { ...source, id: 'my-junction', label: '第二版' });
+    expect(own.presets(mod.id).filter((p) => p.id === 'my-junction').length).toBe(1);
+    expect(own.find(mod.id, 'my-junction')?.label).toBe('第二版');
+  });
+
+  it('merges module defaults under a preset and rejects unknown scenarios', () => {
+    const values = new Catalog(SCENARIOS).values(mod.id, mod.presets[0].id);
+    for (const key of Object.keys(mod.defaults)) expect(values[key]).toBeDefined();
+    expect(() => new Catalog(SCENARIOS).add('nope', source)).toThrow();
+    expect(() => new Catalog(SCENARIOS, [{ scenario: 'intersection' }])).toThrow(/invalid/);
   });
 });

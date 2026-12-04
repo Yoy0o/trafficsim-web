@@ -73,14 +73,14 @@ async function main() {
     optimizeDeps: { noDiscovery: true },
   });
   try {
-    const { SCENARIOS, getScenario } = await server.ssrLoadModule('/src/scenarios/index.ts');
+    const { SCENARIOS, getScenario, presetsOf } = await server.ssrLoadModule('/src/scenarios/index.ts');
     const { parseCaseText, formatIssues } = await server.ssrLoadModule('/src/core/casefile.ts');
     const { dataOf } = await server.ssrLoadModule('/src/core/types.ts');
 
     if (args.list) {
       for (const mod of SCENARIOS) {
         process.stdout.write(`\n${mod.id} — ${mod.name}\n`);
-        for (const p of mod.presets) {
+        for (const p of presetsOf(mod.id)) {
           process.stdout.write(`  ${p.kind === 'data' ? '[data]' : '      '} ${pad(`${mod.id}/${p.id}`, 46)} ${p.label}\n`);
         }
       }
@@ -93,7 +93,7 @@ async function main() {
     if (typeof args.preset === 'string') {
       const [sid, pid] = args.preset.split('/');
       const mod = SCENARIOS.find((m) => m.id === sid);
-      preset = mod?.presets.find((p) => p.id === pid);
+      preset = (mod ? presetsOf(mod.id) : []).find((p) => p.id === pid);
       if (!mod || !preset) {
         process.stderr.write(`未找到预设 ${args.preset}；用 --list 查看全部\n`);
         return 1;

@@ -1,24 +1,17 @@
 import {
-  DATA_PARAM,
-  type DataIssue,
-  type KpiDef,
-  type ParamData,
-  type ParamDef,
   type ParamValues,
   type Scenario,
-  type ScenarioModule,
   type SnapshotData,
   type WorldDescriptor,
   bool,
   dataOf,
-  isFiniteNumber,
   num,
   str,
 } from '../../core/types';
 import { Rng, logitChoice } from '../../core/rng';
 import { clamp, round } from '../../core/math';
 import { Histogram, TimeAverage, Welford, bandOf, littlesLawError, mmcWait } from '../../core/metrics';
-import { PROFILE_OPTIONS, PoissonSource, resolveProfile, validateProfileData } from '../../core/demand';
+import { PoissonSource, resolveProfile } from '../../core/demand';
 import { FieldAccumulator } from '../../core/field-accumulator';
 import { SnapshotBuilder } from '../../core/snapshot';
 import { RateMeter } from '../../core/metrics';
@@ -34,63 +27,15 @@ import {
 import { ServicePoint } from '../../models/service-point';
 import { LEVEL_HEIGHT, buildBuilding, buildFieldTable, type BuildingLayout, type FieldTable } from './layout';
 import { buildFromPlan, parseFloorPlan } from './plan';
-
-/**
- * Case data accepted by this pack (all entries optional):
- *
- *   plan           explicit floor plan — see plan.ts. Replaces the procedural
- *                  mall generator and every geometry parameter.
- *   entranceShares [w0, w1, ...]  split of arrivals over the main entrances,
- *                  in layout order (generator: west, east). A plan can carry
- *                  the same thing as `share` on each main door.
- *   profile        [{t, f}]  measured arrival curve, used when profile = custom.
- */
-function parseShares(raw: unknown): number[] | null {
-  if (!Array.isArray(raw) || raw.length === 0) return null;
-  if (!raw.every((v) => isFiniteNumber(v) && v >= 0)) return null;
-  return (raw as number[]).some((v) => v > 0) ? (raw as number[]) : null;
-}
-
-function validateBuildingData(data: ParamData): DataIssue[] {
-  const issues: DataIssue[] = [];
-  const known = new Set(['plan', 'entranceShares', 'profile']);
-  for (const key of Object.keys(data)) {
-    if (!known.has(key)) issues.push({ level: 'warn', path: `data.${key}`, message: '建筑场景不识别该数据项，已忽略' });
-  }
-  if (data.plan !== undefined) {
-    const plan = parseFloorPlan(data.plan, issues);
-    if (plan) {
-      // Rasterise once here so a sealed room is reported at import time, with
-      // the element's name, instead of as a worker error on the first run.
-      try {
-        buildFromPlan(plan);
-      } catch (err) {
-        issues.push({ level: 'error', path: 'data.plan', message: (err as Error).message });
-      }
-    }
-  }
-  if (data.entranceShares !== undefined && !parseShares(data.entranceShares)) {
-    issues.push({ level: 'error', path: 'data.entranceShares', message: '应为非负数数组，且至少一个大于 0' });
-  }
-  validateProfileData(data, issues);
-  return issues;
-}
-
-function describeBuildingData(data: ParamData): string[] {
-  const out: string[] = [];
-  const plan = data.plan !== undefined ? parseFloorPlan(data.plan) : null;
-  if (plan) {
-    out.push(
-      `楼层平面 ${plan.width}×${plan.height} m · ${plan.levels.length} 层 · ${plan.zones.length} 个区域 · ${plan.doors.length} 个出入口（取代参数化布局）`,
-    );
-  } else if (data.plan !== undefined) out.push('楼层平面（格式有误，未生效）');
-  if (parseShares(data.entranceShares)) out.push('各入口客流分担比例');
-  if (Array.isArray(data.profile)) out.push(`实测客流曲线（${data.profile.length} 个采样点）`);
-  return out;
-}
+import { parseShares } from './data';
 
 /** Radius around a unit's doorway that is kept for walking, m. */
 const DOOR_APRON = 3.5;
+
+/** Whether a point lies within `radius` of any of the unit's doorways. */
+function inDoorApron(zone: { doors?: [number, number][] }, x: number, y: number, radius: number): boolean {
+  return (zone.doors ?? []).some(([dx, dy]) => Math.hypot(x - dx, y - dy) <= radius);
+}
 
 const KIND_VISITOR = 0;
 const KIND_STAFF = 1;
@@ -244,8 +189,15 @@ export class BuildingScenario implements Scenario {
       // line, the screening queue (which stands still) sat exactly where the
       // exit stream needed to pass, and at ~3800 P/h the doorway locked solid.
       const width = this.layout.exits[mains[i].exitId].width;
-      const e = { x: mains[i].x + iy * (width / 4), y: mains[i].y - ix * (width / 4) };
-      this.entryPoints.push({ x: e.x, y: e.y, spread: Math.max(0.4, Math.min(2.5, width / 4 - 0.3)) });
+      const e = {
+        x: mains[i].x + iy * (width / 4),
+        y: mains[i].y - ix * (width / 4),
+      };
+      this.entryPoints.push({
+        x: e.x,
+        y: e.y,
+        spread: Math.max(0.4, Math.min(2.5, width / 4 - 0.3)),
+      });
       const sx = e.x + ix * 3.5;
       const sy = e.y + iy * 3.5;
       this.security.push(
@@ -327,12 +279,7 @@ export class BuildingScenario implements Scenario {
         // Spread along the door line, shallow along the walking direction.
         const across = e.inward[0] !== 0;
         const entry = this.entryPoints[i];
-        const spot = this.walkableNear(
-          entry.x,
-          entry.y,
-          across ? 1.2 : entry.spread,
-          across ? entry.spread : 1.2,
-        );
+        const spot = this.walkableNear(entry.x, entry.y, across ? 1.2 : entry.spread, across ? entry.spread : 1.2);
         const idx = this.store.spawn(
           spot[0],
           spot[1],
@@ -490,9 +437,7 @@ export class BuildingScenario implements Scenario {
    * two levels route through the intermediate ones.
    */
   private choosePortal(i: number, from: number, to: number): number {
-    const candidates = this.layout.portals.filter(
-      (p) => p.from === from && Math.abs(p.to - to) < Math.abs(from - to),
-    );
+    const candidates = this.layout.portals.filter((p) => p.from === from && Math.abs(p.to - to) < Math.abs(from - to));
     if (candidates.length === 0) return -1;
     const utilities = candidates.map((p) => {
       const grid = this.layout.grids[from];
@@ -571,7 +516,10 @@ export class BuildingScenario implements Scenario {
       // Pre-movement time (recognition + response), lognormal-ish. This
       // dominates total evacuation time in real buildings far more than
       // walking speed does.
-      plan.evacDelay = Math.max(2, this.rng.normalClamped(this.preMovementMean, this.preMovementMean * 0.5, 2, this.preMovementMean * 3));
+      plan.evacDelay = Math.max(
+        2,
+        this.rng.normalClamped(this.preMovementMean, this.preMovementMean * 0.5, 2, this.preMovementMean * 3),
+      );
     }
   }
 
@@ -655,8 +603,7 @@ export class BuildingScenario implements Scenario {
           // threshold turns into a slow-drifting obstacle in the one place
           // everybody else has to pass; enough of them and the door clots,
           // then the corridor outside it (seen 2.5 h into a rising afternoon).
-          (!zone.door ||
-            Math.hypot(this.store.x[i] - zone.door[0], this.store.y[i] - zone.door[1]) > DOOR_APRON)
+          !inDoorApron(zone, this.store.x[i], this.store.y[i], DOOR_APRON)
         ) {
           this.store.state[i] = PedState.Dwelling;
           this.store.timer[i] = Math.max(
@@ -671,7 +618,7 @@ export class BuildingScenario implements Scenario {
             for (let attempt = 0; attempt < 6; attempt++) {
               plan.dx = zone.rect[0] + this.rng.range(1, Math.max(1.2, zone.rect[2] - 1));
               plan.dy = zone.rect[1] + this.rng.range(1, Math.max(1.2, zone.rect[3] - 1));
-              if (!zone.door || Math.hypot(plan.dx - zone.door[0], plan.dy - zone.door[1]) > DOOR_APRON + 1.5) break;
+              if (!inDoorApron(zone, plan.dx, plan.dy, DOOR_APRON + 1.5)) break;
             }
           }
           if (plan && !plan.reachedFirst) {
@@ -897,8 +844,22 @@ export class BuildingScenario implements Scenario {
         palette: 'density',
       })),
       agentKinds: [
-        { id: KIND_VISITOR, label: '顾客', shape: 'person', size: [0.48, 0.48, 1.7], color: 0x7dd3fc, capacity: 4000 },
-        { id: KIND_STAFF, label: '员工', shape: 'person', size: [0.48, 0.48, 1.75], color: 0xfcd34d, capacity: 400 },
+        {
+          id: KIND_VISITOR,
+          label: '顾客',
+          shape: 'person',
+          size: [0.48, 0.48, 1.7],
+          color: 0x7dd3fc,
+          capacity: 4000,
+        },
+        {
+          id: KIND_STAFF,
+          label: '员工',
+          shape: 'person',
+          size: [0.48, 0.48, 1.75],
+          color: 0xfcd34d,
+          capacity: 400,
+        },
       ],
       notes: [
         '布局默认参数化生成；楼层平面、客流曲线与入口分担可由案例数据给定（见 docs/DATA-INTEGRATION.md）',
@@ -1009,133 +970,3 @@ export class BuildingScenario implements Scenario {
     };
   }
 }
-
-const params: ParamDef[] = [
-  { key: 'width', label: '建筑长度', group: '建筑', type: 'number', min: 60, max: 200, step: 10, unit: 'm', supersededBy: 'plan' },
-  { key: 'height', label: '建筑宽度', group: '建筑', type: 'number', min: 40, max: 140, step: 10, unit: 'm', supersededBy: 'plan' },
-  { key: 'corridorWidth', label: '中庭/主通道宽度', group: '建筑', type: 'number', min: 6, max: 30, step: 1, unit: 'm', supersededBy: 'plan' },
-  { key: 'shopsPerBand', label: '单侧商铺数', group: '建筑', type: 'number', min: 3, max: 12, step: 1, unit: '间', supersededBy: 'plan' },
-  { key: 'exitWidth', label: '出入口净宽', group: '建筑', type: 'number', min: 2, max: 12, step: 0.5, unit: 'm', supersededBy: 'plan' },
-  { key: 'escalators', label: '扶梯组数', group: '建筑', type: 'number', min: 1, max: 4, step: 1, unit: '组', supersededBy: 'plan' },
-  { key: 'escalatorTravel', label: '扶梯运行时间', group: '建筑', type: 'number', min: 12, max: 45, step: 1, unit: 's', help: '导入楼层平面时，仅对未自带该参数的竖向通道生效' },
-  { key: 'escalatorRate', label: '扶梯通行能力', group: '建筑', type: 'number', min: 0.4, max: 2.2, step: 0.1, unit: 'P/s', help: '导入楼层平面时，仅对未自带该参数的竖向通道生效' },
-
-  { key: 'arrivalRate', label: '到达客流', group: '需求', type: 'number', min: 300, max: 20000, step: 100, unit: 'P/h' },
-  {
-    key: 'profile',
-    label: '客流时变曲线',
-    group: '需求',
-    type: 'enum',
-    options: PROFILE_OPTIONS,
-    sweepable: false,
-  },
-  { key: 'dwellMean', label: '平均驻留时长', group: '需求', type: 'number', min: 60, max: 1800, step: 30, unit: 's' },
-  { key: 'visitsMean', label: '人均到访店铺数', group: '需求', type: 'number', min: 1, max: 5, step: 0.1, unit: '个' },
-  { key: 'upShare', label: '二层目的地占比', group: '需求', type: 'number', min: 0, max: 100, step: 5, unit: '%', supersededBy: 'plan' },
-
-  { key: 'securityEnabled', label: '启用入口安检', group: '安检', type: 'bool' },
-  { key: 'securityLanes', label: '单入口安检通道数', group: '安检', type: 'number', min: 1, max: 12, step: 1, unit: '条' },
-  { key: 'securityTime', label: '单人安检时长', group: '安检', type: 'number', min: 2, max: 20, step: 0.5, unit: 's' },
-
-  { key: 'socialA', label: '社会力强度 A', group: '行人行为', type: 'number', min: 4, max: 30, step: 1, unit: 'm/s²' },
-  { key: 'fdWeight', label: '基本图锚定权重', group: '行人行为', type: 'number', min: 0, max: 100, step: 5, unit: '%' },
-  { key: 'exitTheta', label: '出口选择随机性 θ', group: '行人行为', type: 'number', min: 2, max: 80, step: 2, unit: '-' },
-
-  { key: 'evacAt', label: '疏散报警时刻（0=不疏散）', group: '疏散推演', type: 'number', min: 0, max: 3600, step: 60, unit: 's' },
-  { key: 'preMovement', label: '平均预动作时间', group: '疏散推演', type: 'number', min: 5, max: 300, step: 5, unit: 's' },
-
-  { key: 'warmup', label: '预热时间（不计入指标）', group: '运行', type: 'number', min: 0, max: 1200, step: 60, unit: 's' },
-  { key: 'horizon', label: '仿真时长', group: '运行', type: 'number', min: 600, max: 10800, step: 300, unit: 's', sweepable: false },
-  DATA_PARAM,
-];
-
-const defaults: ParamValues = {
-  data: {},
-  width: 120,
-  height: 80,
-  corridorWidth: 14,
-  shopsPerBand: 6,
-  exitWidth: 6,
-  escalators: 2,
-  escalatorTravel: 22,
-  escalatorRate: 1.1,
-  arrivalRate: 4800,
-  profile: 'am-peak',
-  dwellMean: 420,
-  visitsMean: 2.2,
-  upShare: 45,
-  securityEnabled: true,
-  securityLanes: 6,
-  securityTime: 6,
-  socialA: DEFAULT_PED_PARAMS.socialA,
-  fdWeight: 85,
-  exitTheta: 20,
-  evacAt: 0,
-  preMovement: 60,
-  warmup: 300,
-  horizon: 3600,
-};
-
-const kpis: KpiDef[] = [
-  { key: 'occupancy', label: '在场人数', unit: '人', better: 'none', decimals: 0, headline: true },
-  {
-    key: 'density95',
-    label: '95% 人群密度',
-    unit: 'P/m²',
-    better: 'lower',
-    decimals: 2,
-    headline: true,
-    bands: FRUIN_LOS_BANDS.map((b) => ({ max: b.max, label: b.label, color: b.color })),
-  },
-  { key: 'secWait', label: '安检平均等待', unit: 's', better: 'lower', decimals: 1, headline: true },
-  { key: 'escWait', label: '扶梯平均等待', unit: 's', better: 'lower', decimals: 1 },
-  { key: 'walkTime', label: '入口到首个目的地', unit: 's', better: 'lower', decimals: 1 },
-  { key: 'secQueue', label: '安检排队人数', unit: '人', better: 'lower', decimals: 0 },
-  { key: 'rset99', label: '疏散完成时间 RSET₉₉', unit: 's', better: 'lower', decimals: 0, headline: true },
-  { key: 'exitFlow', label: '出口通过流率', unit: 'P/h', better: 'higher', decimals: 0 },
-  { key: 'secWaitMmc', label: 'M/M/c 解析等待（校核）', unit: 's', better: 'none', decimals: 1 },
-  { key: 'littleError', label: 'Little 定律残差', unit: '-', better: 'lower', decimals: 3 },
-];
-
-export const buildingModule: ScenarioModule = {
-  id: 'building',
-  name: '大型综合建筑 · 人流',
-  blurb:
-    '双层商业综合体的人流推演：社会力模型 + Weidmann 基本图 + Fruin 服务水平，含入口安检、扶梯排队、商铺驻留与疏散（RSET）推演。',
-  horizon: 3600,
-  params,
-  defaults,
-  kpis,
-  validateData: validateBuildingData,
-  describeData: describeBuildingData,
-  presets: [
-    { id: 'weekday', label: '基准：工作日平峰', values: { ...defaults } },
-    {
-      id: 'weekend',
-      label: '周末高峰',
-      note: '客流 12000 P/h，双峰曲线',
-      values: { ...defaults, arrivalRate: 12000, profile: 'double-peak', visitsMean: 2.8 },
-    },
-    {
-      id: 'security-bottleneck',
-      label: '安检瓶颈诊断',
-      note: '2 条通道 + 9 s 查验，观察溢出',
-      values: { ...defaults, arrivalRate: 9000, securityLanes: 2, securityTime: 9 },
-    },
-    {
-      id: 'surge',
-      label: '散场脉冲',
-      note: '瞬时冲击下的通道与扶梯能力',
-      values: { ...defaults, arrivalRate: 9000, profile: 'surge', dwellMean: 180 },
-    },
-    {
-      id: 'evacuation',
-      label: '疏散演练（RSET）',
-      note: '第 900 s 报警，预动作 60 s',
-      values: { ...defaults, arrivalRate: 9000, evacAt: 900, preMovement: 60, horizon: 2400, warmup: 0 },
-    },
-  ],
-  create(values, seed) {
-    return new BuildingScenario({ ...defaults, ...values }, seed);
-  },
-};

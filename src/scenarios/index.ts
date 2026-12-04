@@ -1,9 +1,9 @@
 import type { ParamValues, Scenario, ScenarioModule, ScenarioPreset } from '../core/types';
-import { formatIssues, parseCase } from '../core/casefile';
 import { BUILTIN_CASES } from '../cases';
-import { intersectionModule } from './intersection/scenario';
-import { buildingModule } from './building/scenario';
-import { warehouseModule } from './warehouse/scenario';
+import { Catalog } from './catalog';
+import { intersectionModule } from './intersection';
+import { buildingModule } from './building';
+import { warehouseModule } from './warehouse';
 
 /**
  * Scenario registry.
@@ -14,25 +14,14 @@ import { warehouseModule } from './warehouse/scenario';
  * for free. Adding a fourth domain (rail platform, airport terminal, port
  * yard) means adding one module here.
  *
- * Presets come in two kinds. `synthetic` ones are the hand-set what-if
- * configurations each pack ships with; `data` ones are case files built from
- * real-world datasets (src/cases) and go through exactly the validation a
- * user's own case file goes through.
+ * Modules are never modified after load. What can be *picked* for a scenario
+ * — its own what-if presets, the built-in real-data cases, files imported in
+ * this session — is the catalog's business (see catalog.ts).
  */
-export const SCENARIOS: ScenarioModule[] = [intersectionModule, buildingModule, warehouseModule];
+export const SCENARIOS: readonly ScenarioModule[] = [intersectionModule, buildingModule, warehouseModule];
 
-for (const mod of SCENARIOS) {
-  for (const preset of mod.presets) preset.kind ??= 'synthetic';
-}
-for (const doc of BUILTIN_CASES) {
-  const parsed = parseCase(doc, SCENARIOS);
-  if (!parsed.ok || !parsed.preset || !parsed.scenario) {
-    // A broken built-in case is a build defect, not a runtime condition.
-    const id = (doc as { id?: string } | null)?.id ?? '?';
-    throw new Error(`built-in case "${id}" is invalid:\n${formatIssues(parsed.issues)}`);
-  }
-  getScenario(parsed.scenario).presets.push(parsed.preset);
-}
+/** The application's catalog: module presets plus the built-in case files. */
+export const catalog = new Catalog(SCENARIOS, BUILTIN_CASES);
 
 export function getScenario(id: string): ScenarioModule {
   return SCENARIOS.find((s) => s.id === id) ?? SCENARIOS[0];
@@ -42,15 +31,18 @@ export function createScenario(id: string, values: ParamValues, seed: number): S
   return getScenario(id).create(values, seed);
 }
 
+/** Presets and cases of a scenario, in list order. */
+export function presetsOf(id: string): readonly ScenarioPreset[] {
+  return catalog.presets(id);
+}
+
 /** Defaults merged with a preset, ready to hand to `create`. */
 export function presetValues(id: string, presetId: string): ParamValues {
-  const mod = getScenario(id);
-  const preset = mod.presets.find((p) => p.id === presetId);
-  return { ...mod.defaults, ...(preset?.values ?? {}) };
+  return catalog.values(id, presetId);
 }
 
 export function findPreset(id: string, presetId: string): ScenarioPreset | undefined {
-  return getScenario(id).presets.find((p) => p.id === presetId);
+  return catalog.find(id, presetId);
 }
 
-export { intersectionModule, buildingModule, warehouseModule };
+export { Catalog, intersectionModule, buildingModule, warehouseModule };
