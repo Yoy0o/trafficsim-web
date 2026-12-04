@@ -69,15 +69,33 @@ export interface PedParams {
   /** Blend factor for the Weidmann speed cap: 0 = pure SFM, 1 = fully capped. */
   fdWeight: number;
   maxAccel: number;
+  /**
+   * Give-way rule for head-on standoffs: seconds a walker stands blocked by
+   * someone coming the other way before the two sides settle who goes first.
+   * 0 switches the rule off.
+   */
+  yieldAfter: number;
+  /** How long one direction keeps the right of way when the two sides are evenly matched, s. */
+  yieldEpoch: number;
 }
 
 /** Reach of the sidestep response beyond body contact, m, and its strength relative to the repulsion. */
 const EVADE_RANGE = 1.5;
 const EVADE_GAIN = 0.9;
 
+/**
+ * `socialA` is the parameter that sets how much a doorway passes. It was 14
+ * until the door benchmark (scripts/bench-bottleneck.mjs) measured what that
+ * does: one-way specific flow 0.7-0.95 P/(m s), and two crowds holding each
+ * other at arm's length across a doorway at a quarter of that — walkers 0.7-1 m
+ * apart, barely moving, the summed repulsion of the people opposite cancelling
+ * the driving force. At 2 the one-way flow is 1.2-1.3 P/(m s), the figure
+ * design codes use, and flat with door width as in experiments (1.5 gives the
+ * experimental 1.4-1.7; 3 gives 0.9-1.0).
+ */
 export const DEFAULT_PED_PARAMS: PedParams = {
   tau: 0.5,
-  socialA: 14,
+  socialA: 2,
   socialB: 0.3,
   lambda: 0.25,
   wallA: 10,
@@ -86,7 +104,33 @@ export const DEFAULT_PED_PARAMS: PedParams = {
   neighbourRadius: 2.5,
   fdWeight: 0.85,
   maxAccel: 4,
+  yieldAfter: 1,
+  yieldEpoch: 8,
 };
+
+/** How long a walker who gives way stays out of the way, s, and how fast it steps aside, m/s. */
+const YIELD_TIME = 3;
+const YIELD_SPEED = 1;
+/** Radius within which a blocked walker weighs its own side against the other, m. */
+const YIELD_RADIUS = 2;
+/** With the two sides this close to even, a shared coin decides instead of the head count. */
+const YIELD_MARGIN = 2;
+
+/**
+ * Whose turn it is when two opposing groups are evenly matched: a coin that
+ * depends only on the direction of travel and the current epoch, so everyone
+ * walking the same way reaches the same answer and the opposite direction
+ * gets the opposite one. Individual coins would send half of each side out of
+ * the way and leave the other halves still facing each other.
+ */
+export function directionHasTurn(hx: number, hy: number, epoch: number): boolean {
+  // Opposite headings fall in opposite half-turns; the epoch's parity says
+  // which half goes. Strict alternation, like a shuttle signal: fair, and
+  // each side knows its wait is bounded.
+  const half = Math.atan2(hy, hx) + Math.PI / 8;
+  const positive = half >= 0 && half < Math.PI;
+  return (epoch % 2 === 0) === positive;
+}
 
 /** Agent lifecycle states; also the renderer's colour variant. */
 export const PedState = {
@@ -124,6 +168,10 @@ export class PedStore {
   enterT: Float32Array;
   /** Accumulated time spent at speeds below the stalled threshold, s. */
   waited: Float32Array;
+  /** Time spent blocked head-on by someone coming the other way, s. */
+  standoff: Float32Array;
+  /** Remaining time this walker is stepping aside to let the other side through, s. */
+  yielding: Float32Array;
   /** Scenario-defined attributes: current destination id, group id, etc. */
   dest: Int32Array;
   tag: Int32Array;
@@ -148,6 +196,8 @@ export class PedStore {
     this.timer = new Float32Array(capacity);
     this.enterT = new Float32Array(capacity);
     this.waited = new Float32Array(capacity);
+    this.standoff = new Float32Array(capacity);
+    this.yielding = new Float32Array(capacity);
     this.dest = new Int32Array(capacity);
     this.tag = new Int32Array(capacity);
     this.id = new Uint32Array(capacity);
@@ -175,6 +225,8 @@ export class PedStore {
     this.timer[i] = 0;
     this.enterT[i] = t;
     this.waited[i] = 0;
+    this.standoff[i] = 0;
+    this.yielding[i] = 0;
     this.dest[i] = -1;
     this.tag[i] = 0;
     this.id[i] = id;
@@ -207,6 +259,8 @@ export class PedStore {
     this.timer[to] = this.timer[from];
     this.enterT[to] = this.enterT[from];
     this.waited[to] = this.waited[from];
+    this.standoff[to] = this.standoff[from];
+    this.yielding[to] = this.yielding[from];
     this.dest[to] = this.dest[from];
     this.tag[to] = this.tag[from];
     this.id[to] = this.id[from];
@@ -237,6 +291,8 @@ export class PedStore {
     this.timer = f(this.timer);
     this.enterT = f(this.enterT);
     this.waited = f(this.waited);
+    this.standoff = f(this.standoff);
+    this.yielding = f(this.yielding);
     this.field = i32(this.field);
     this.level = i32(this.level);
     this.dest = i32(this.dest);
@@ -268,6 +324,11 @@ export class PedestrianEngine {
   private hash: SpatialHash;
   private neighbours: number[] = [];
   private desired: [number, number] = [0, 0];
+  /** Unit heading each walker's route gives it this step ((0,0): pinned or nowhere to go). */
+  private headX = new Float64Array(0);
+  private headY = new Float64Array(0);
+  /** Simulated time this engine has stepped through, s; drives the give-way epochs. */
+  private clock = 0;
   private wallN: [number, number] = [0, 0];
   /** Local density per agent, P/m^2; exported for LOS reporting. */
   density: Float32Array;
@@ -310,6 +371,28 @@ export class PedestrianEngine {
     const p = this.params;
     const n = store.count;
     if (this.density.length < n) this.density = new Float32Array(n * 2);
+    if (this.headX.length < n) {
+      this.headX = new Float64Array(n * 2);
+      this.headY = new Float64Array(n * 2);
+    }
+    // Route headings first, for everyone: who is "coming the other way"
+    // depends on where the *other* walker means to go, which a single pass
+    // over the agents does not know yet.
+    for (let i = 0; i < n; i++) {
+      let hx = 0;
+      let hy = 0;
+      if (owns(i) && !holds(i) && !grid.isBlockedAt(store.x[i], store.y[i])) {
+        const field = fields[store.field[i]] ?? fields[0];
+        if (grid.descent(field, store.x[i], store.y[i], this.desired)) {
+          hx = this.desired[0];
+          hy = this.desired[1];
+        }
+      }
+      this.headX[i] = hx;
+      this.headY[i] = hy;
+    }
+    this.clock += dt;
+    const epoch = Math.floor(this.clock / Math.max(1, p.yieldEpoch));
 
     this.hash.clear();
     for (let i = 0; i < n; i++) if (owns(i)) this.hash.insert(i, store.x[i], store.y[i]);
@@ -348,21 +431,35 @@ export class PedestrianEngine {
         }
       }
 
+      // Route heading (what others read as this walker's direction of travel).
+      const rx = this.headX[i];
+      const ry = this.headY[i];
       if (!pinned) {
-        const field = fields[store.field[i]] ?? fields[0];
-        const ok = grid.descent(field, xi, yi, this.desired);
+        hx = rx;
+        hy = ry;
+        const ok = hx !== 0 || hy !== 0;
         let vTarget = store.vFree[i];
         if (p.fdWeight > 0) {
           const vFd = weidmannSpeed(store.vFree[i], Math.max(0.05, this.density[i]));
           vTarget = store.vFree[i] * (1 - p.fdWeight) + vFd * p.fdWeight;
         }
         if (!ok) vTarget = 0;
-        else {
-          hx = this.desired[0];
-          hy = this.desired[1];
+        if (ok && store.yielding[i] > 0) {
+          // Giving way: step back and to the right, out of the line the other
+          // side needs, instead of pressing on.
+          store.yielding[i] -= dt;
+          // In the open: back and to the right. Inside a neck there is no
+          // "to the right" — walk straight back out of it.
+          const tight = grid.wallClearance(xi, yi) - ri < 0.35;
+          const bx = tight ? -rx : -0.25 * rx + ry;
+          const by = tight ? -ry : -0.25 * ry - rx;
+          const bl = Math.hypot(bx, by);
+          hx = bx / bl;
+          hy = by / bl;
+          vTarget = Math.min(vTarget, YIELD_SPEED);
         }
-        ax += (this.desired[0] * vTarget - store.vx[i]) / p.tau;
-        ay += (this.desired[1] * vTarget - store.vy[i]) / p.tau;
+        ax += (hx * vTarget - store.vx[i]) / p.tau;
+        ay += (hy * vTarget - store.vy[i]) / p.tau;
       } else {
         // Pinned agents still shed velocity rather than teleport to rest.
         ax += -store.vx[i] / Math.max(0.1, p.tau);
@@ -371,6 +468,13 @@ export class PedestrianEngine {
 
       // Social repulsion + contact.
       const vi = Math.hypot(store.vx[i], store.vy[i]);
+      // Give-way bookkeeping: is someone coming the other way right in front,
+      // and how do the two sides compare around here?
+      const weighs = p.yieldAfter > 0 && !pinned && (rx !== 0 || ry !== 0) && store.yielding[i] <= 0;
+      let facing = false;
+      let mine = 1;
+      let theirs = 0;
+      let follow = 0;
       for (let k = 0; k < count; k++) {
         const j = this.neighbours[k];
         if (j === i) continue;
@@ -387,6 +491,20 @@ export class PedestrianEngine {
         const nx = dx / d;
         const ny = dy / d;
         const rsum = ri + store.radius[j];
+        if (weighs && d < YIELD_RADIUS) {
+          const along = this.headX[j] * rx + this.headY[j] * ry;
+          if (along > 0.5) {
+            mine++;
+            // The person in front of me, going my way, is standing aside: so
+            // do I. Otherwise the place they vacate is refilled from behind
+            // within a second and the other side never gets through.
+            if (d < 1.6 && -(nx * rx + ny * ry) > 0.3 && store.yielding[j] > follow) follow = store.yielding[j];
+          } else if (along < -0.5 && store.yielding[j] <= 0) {
+            theirs++;
+            // In front of me, within a step, and I am going nowhere: a standoff.
+            if (d < rsum + 0.7 && -(nx * rx + ny * ry) > 0.5) facing = true;
+          }
+        }
         let aniso = 1;
         if (p.lambda < 1 && vi > 1e-3) {
           const cosPhi = (-nx * store.vx[i] - ny * store.vy[i]) / vi;
@@ -424,6 +542,23 @@ export class PedestrianEngine {
           const overlap = rsum - d;
           ax += p.contactK * overlap * nx;
           ay += p.contactK * overlap * ny;
+        }
+      }
+
+      if (weighs && follow > 0.3) {
+        store.yielding[i] = follow;
+        store.standoff[i] = 0;
+      } else if (weighs) {
+        if (facing && vi < 0.2) store.standoff[i] += dt;
+        else store.standoff[i] = Math.max(0, store.standoff[i] - 2 * dt);
+        if (store.standoff[i] > p.yieldAfter) {
+          // The larger group keeps going and the smaller one stands aside;
+          // when they are about even, the direction whose turn it is goes.
+          const lose =
+            theirs >= mine + YIELD_MARGIN || (theirs > mine - YIELD_MARGIN && !directionHasTurn(rx, ry, epoch));
+          store.standoff[i] = 0;
+          // A little spread, so a row of walkers does not step back in unison and return in unison.
+          if (lose) store.yielding[i] = YIELD_TIME * (0.75 + 0.5 * ((store.id[i] * 0.618034) % 1));
         }
       }
 
