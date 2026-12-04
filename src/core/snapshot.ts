@@ -13,6 +13,8 @@ export class SnapshotBuilder {
   private attr: Uint8Array;
   private ids: Uint32Array;
   private n = 0;
+  private lampStates: Uint8Array | null = null;
+  private lampCount = 0;
   private fields: SnapshotField[] = [];
   private events: SimEvent[] = [];
   private kpis: Record<string, number> = {};
@@ -55,6 +57,17 @@ export class SnapshotBuilder {
     this.n++;
   }
 
+  /** State of the world's lamp `index` for this frame (see `LampState`). */
+  lamp(index: number, state: number): void {
+    if (!this.lampStates || index >= this.lampStates.length) {
+      const grown = new Uint8Array(Math.max(8, (index + 1) * 2));
+      if (this.lampStates) grown.set(this.lampStates);
+      this.lampStates = grown;
+    }
+    this.lampStates[index] = state;
+    if (index >= this.lampCount) this.lampCount = index + 1;
+  }
+
   field(id: string, data: Float32Array): void {
     this.fields.push({ id, data });
   }
@@ -80,6 +93,7 @@ export class SnapshotBuilder {
       pose: this.pose.slice(0, this.n * POSE_STRIDE),
       attr: this.attr.slice(0, this.n * ATTR_STRIDE),
       ids: this.ids.slice(0, this.n),
+      lamps: this.lampStates && this.lampCount > 0 ? this.lampStates.slice(0, this.lampCount) : undefined,
       fields: this.fields,
       kpis: this.kpis,
       events: this.events,
@@ -107,6 +121,7 @@ export function snapshotTransferables(s: SnapshotData): Transferable[] {
     s.attr.buffer as ArrayBuffer,
     s.ids.buffer as ArrayBuffer,
   ];
+  if (s.lamps) list.push(s.lamps.buffer as ArrayBuffer);
   for (const f of s.fields) list.push(f.data.buffer as ArrayBuffer);
   return list;
 }

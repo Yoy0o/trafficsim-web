@@ -85,13 +85,36 @@ export interface FieldDescriptor {
 export interface AgentKindDescriptor {
   id: number;
   label: string;
-  shape: 'person' | 'car' | 'truck' | 'bike' | 'amr' | 'forklift';
+  shape: 'person' | 'car' | 'truck' | 'bus' | 'bike' | 'amr' | 'amr-loaded' | 'forklift';
   /** [width, length, height] in metres. */
   size: [number, number, number];
   color: number;
   /** Upper bound on simultaneous instances; sizes the InstancedMesh. */
   capacity: number;
 }
+
+/**
+ * A light whose state changes during the run: a traffic signal head, a
+ * pedestrian signal, a status beacon. The world declares where it stands;
+ * each snapshot carries one state byte per lamp, in the same order.
+ */
+export interface LampDescriptor {
+  id: string;
+  x: number;
+  y: number;
+  z: number;
+  /** Direction the lamp faces, rad (same convention as agent headings). */
+  heading: number;
+  kind: 'vehicle-signal' | 'arrow-signal' | 'ped-signal' | 'beacon';
+  /**
+   * Optional strip on the ground lit with the lamp's state — the stop line a
+   * signal controls. From the usual high camera a signal head is a few
+   * pixels; the strip is what makes the phase readable.
+   */
+  span?: [number, number, number, number];
+}
+
+export const LampState = { Off: 0, Red: 1, Amber: 2, Green: 3 } as const;
 
 export interface WorldDescriptor {
   scenarioId: string;
@@ -102,6 +125,8 @@ export interface WorldDescriptor {
   markers: MarkerShape[];
   fields: FieldDescriptor[];
   agentKinds: AgentKindDescriptor[];
+  /** Lights with per-frame state; see `SnapshotData.lamps`. */
+  lamps?: LampDescriptor[];
   /** Free-form notes surfaced in the UI (data provenance, calibration source). */
   notes?: string[];
 }
@@ -130,6 +155,8 @@ export interface SnapshotData {
   attr: Uint8Array;
   /** Stable per-agent id, for trails and picking. */
   ids: Uint32Array;
+  /** One `LampState` per entry of `WorldDescriptor.lamps`. */
+  lamps?: Uint8Array;
   fields: SnapshotField[];
   kpis: Record<string, number>;
   events: SimEvent[];
