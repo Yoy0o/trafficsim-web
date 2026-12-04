@@ -1,11 +1,10 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import {
-  POSE_STRIDE,
-  type AgentKindDescriptor,
-  type SnapshotData,
-  type WorldDescriptor,
-} from '../core/types';
+import type { SnapshotData, WorldDescriptor } from '../core/types';
+import { AgentLayers } from './agents';
+import { cameraPose, fieldPlane, planRoot } from './frame';
+import { disposeDeep, mergeGeometries } from './geometry';
+import { LampLayer } from './lamps';
 import { rampTexture, type PaletteId } from './palette';
 
 /**
@@ -16,25 +15,26 @@ import { rampTexture, type PaletteId } from './palette';
  * poses, raster fields, per-frame). That is what lets three very different
  * simulations share one view, one camera, one overlay system and one legend.
  *
+ * What is drawn where:
+ *   - agents.ts        one instanced, procedurally modelled mesh per agent
+ *                      kind, blended between snapshots (agent-models.ts,
+ *                      motion.ts)
+ *   - lamps.ts         signal heads and their stop-line strips
+ *   - frame.ts         how the simulation's plane maps to the scene, and the
+ *                      camera views that go with it
+ *   - this file        static geometry, raster overlays, camera
+ *
+ * Everything drawn from simulation coordinates hangs under `plan` (see
+ * frame.ts) and is written as (x, height, y); only the camera and the lights
+ * live in scene coordinates.
+ *
  * Performance notes, in rough order of importance:
  *   - one InstancedMesh per agent kind, sized from the pack's declared capacity
- *   - instance matrices written from the snapshot's typed arrays with no
- *     intermediate objects
  *   - raster fields uploaded as a single-channel DataTexture and coloured in
  *     the shader, so a 100x80 field costs one texture update rather than
  *     thousands of vertices
  *   - static geometry merged per material
  */
-
-const UP = new THREE.Vector3(0, 1, 0);
-
-interface AgentLayer {
-  kind: AgentKindDescriptor;
-  mesh: THREE.InstancedMesh;
-  /** Per-instance colour, so a state change recolours without a new mesh. */
-  colours: THREE.InstancedBufferAttribute;
-  count: number;
-}
 
 interface FieldLayer {
   id: string;
@@ -53,33 +53,21 @@ export interface RendererOptions {
   trails?: boolean;
 }
 
-/** State -> colour multiplier, shared by all packs (0 = normal). */
-const STATE_TINT: Record<number, [number, number, number]> = {
-  0: [1, 1, 1],
-  1: [0.78, 0.86, 1.0],
-  2: [1.0, 0.82, 0.35],
-  3: [1.0, 0.45, 0.4],
-  4: [0.55, 1.0, 0.75],
-  5: [0.7, 0.7, 0.95],
-  6: [1.0, 0.75, 0.2],
-  7: [0.95, 0.95, 0.4],
-  8: [1.0, 0.3, 0.3],
-};
-
 export class SceneRenderer {
   readonly scene = new THREE.Scene();
   readonly camera: THREE.PerspectiveCamera;
   private readonly renderer: THREE.WebGLRenderer;
   private readonly controls: OrbitControls;
+  /** Simulation plane -> scene; parent of everything built from simulation coordinates. */
+  private readonly plan = planRoot();
   private readonly staticGroup = new THREE.Group();
-  private readonly agentGroup = new THREE.Group();
   private readonly fieldGroup = new THREE.Group();
-  private readonly layers = new Map<number, AgentLayer>();
+  private readonly agents = new AgentLayers();
+  private readonly lamps = new LampLayer();
   private readonly fields = new Map<string, FieldLayer>();
-  private readonly dummy = new THREE.Object3D();
-  private readonly colour = new THREE.Color();
   private world: WorldDescriptor | null = null;
   private disposed = false;
+  private active = true;
   private hiddenLevels = new Set<number>();
 
   constructor(canvas: HTMLCanvasElement) {
@@ -93,30 +81,35 @@ export class SceneRenderer {
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.08;
     this.controls.maxPolarAngle = Math.PI * 0.49;
-    this.scene.add(this.staticGroup, this.agentGroup, this.fieldGroup);
+    this.plan.add(this.staticGroup, this.lamps.group, this.agents.group, this.fieldGroup);
+    this.scene.add(this.plan);
 
-    const hemi = new THREE.HemisphereLight(0xdbeafe, 0x0f172a, 0.85);
-    const dir = new THREE.DirectionalLight(0xffffff, 1.1);
-    dir.position.set(60, 120, 40);
-    this.scene.add(hemi, dir);
+    // A key light from one side and a cooler fill from the other, so the
+    // faceted models read as shapes rather than as flat silhouettes.
+    const hemi = new THREE.HemisphereLight(0xdbeafe, 0x0f172a, 0.9);
+    const key = new THREE.DirectionalLight(0xfff4e0, 1.25);
+    key.position.set(60, 120, 40);
+    const fill = new THREE.DirectionalLight(0x9db8ff, 0.35);
+    fill.position.set(-80, 60, -50);
+    this.scene.add(hemi, key, fill);
   }
 
   /** Rebuild everything for a new scenario. */
   setWorld(world: WorldDescriptor): void {
     this.world = world;
     this.clearGroup(this.staticGroup);
-    this.clearGroup(this.agentGroup);
     this.clearGroup(this.fieldGroup);
-    this.layers.clear();
     this.fields.clear();
     this.hiddenLevels.clear();
+    this.agents.setHiddenLevels(this.hiddenLevels);
 
     this.buildGround(world);
     this.buildBlocks(world);
     this.buildPaths(world);
     this.buildMarkers(world);
     this.buildFields(world);
-    this.buildAgentLayers(world);
+    this.agents.build(world.agentKinds);
+    this.lamps.build(world.lamps ?? []);
     this.fitDepthCues(world);
     this.frameCamera(world);
   }
@@ -273,8 +266,7 @@ export class SceneRenderer {
       ramp.minFilter = THREE.LinearFilter;
       ramp.magFilter = THREE.LinearFilter;
 
-      const geo = new THREE.PlaneGeometry(field.nx * field.cell, field.ny * field.cell);
-      geo.rotateX(-Math.PI / 2);
+      const geo = fieldPlane(field);
       const mat = new THREE.ShaderMaterial({
         transparent: true,
         depthWrite: false,
@@ -304,11 +296,6 @@ export class SceneRenderer {
         `,
       });
       const mesh = new THREE.Mesh(geo, mat);
-      mesh.position.set(
-        field.originX + (field.nx * field.cell) / 2,
-        field.z,
-        field.originY + (field.ny * field.cell) / 2,
-      );
       mesh.visible = false;
       mesh.renderOrder = 2;
       this.fieldGroup.add(mesh);
@@ -326,67 +313,15 @@ export class SceneRenderer {
     }
   }
 
-  private buildAgentLayers(world: WorldDescriptor): void {
-    for (const kind of world.agentKinds) {
-      const geo = agentGeometry(kind);
-      const mat = new THREE.MeshStandardMaterial({
-        color: 0xffffff,
-        roughness: 0.55,
-        metalness: 0.1,
-        vertexColors: true,
-      });
-      const mesh = new THREE.InstancedMesh(geo, mat, Math.max(1, kind.capacity));
-      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-      mesh.count = 0;
-      mesh.frustumCulled = false;
-      const colours = new THREE.InstancedBufferAttribute(new Float32Array(Math.max(1, kind.capacity) * 3), 3);
-      colours.setUsage(THREE.DynamicDrawUsage);
-      mesh.geometry.setAttribute('color', colours);
-      this.agentGroup.add(mesh);
-      this.layers.set(kind.id, { kind, mesh, colours, count: 0 });
-    }
-  }
-
   /**
-   * Write one frame. Hot path: no allocation, one matrix compose per agent.
+   * Take one frame from the simulation. Agents are not drawn here: the frame
+   * is handed to the agent layer, which blends towards it on every animation
+   * frame (see `render`).
    */
   update(snapshot: SnapshotData): void {
     if (this.disposed) return;
-    for (const layer of this.layers.values()) layer.count = 0;
-
-    for (let i = 0; i < snapshot.count; i++) {
-      const kind = snapshot.attr[i * 2];
-      const layer = this.layers.get(kind);
-      if (!layer) continue;
-      if (layer.count >= layer.mesh.instanceMatrix.count) continue; // capacity reached
-      const p = i * POSE_STRIDE;
-      const x = snapshot.pose[p];
-      const y = snapshot.pose[p + 1];
-      const z = snapshot.pose[p + 2];
-      if (this.hiddenLevels.size > 0 && this.hiddenLevels.has(Math.round(z / 6))) continue;
-      const heading = snapshot.pose[p + 3];
-      this.dummy.position.set(x, z + layer.kind.size[2] / 2, y);
-      this.dummy.quaternion.setFromAxisAngle(UP, -heading);
-      this.dummy.updateMatrix();
-      layer.mesh.setMatrixAt(layer.count, this.dummy.matrix);
-
-      const state = snapshot.attr[i * 2 + 1];
-      const tint = STATE_TINT[state] ?? STATE_TINT[0];
-      this.colour.setHex(layer.kind.color);
-      layer.colours.setXYZ(
-        layer.count,
-        this.colour.r * tint[0],
-        this.colour.g * tint[1],
-        this.colour.b * tint[2],
-      );
-      layer.count++;
-    }
-
-    for (const layer of this.layers.values()) {
-      layer.mesh.count = layer.count;
-      layer.mesh.instanceMatrix.needsUpdate = true;
-      layer.colours.needsUpdate = true;
-    }
+    this.agents.push(snapshot, performance.now());
+    if (snapshot.lamps) this.lamps.update(snapshot.lamps);
 
     for (const field of snapshot.fields) {
       const target = this.fields.get(field.id);
@@ -416,6 +351,7 @@ export class SceneRenderer {
   setLevelVisible(levelIndex: number, visible: boolean): void {
     if (visible) this.hiddenLevels.delete(levelIndex);
     else this.hiddenLevels.add(levelIndex);
+    this.agents.setHiddenLevels(this.hiddenLevels);
     // Static geometry is merged per colour, so levels are filtered by height.
     const z = levelIndex * 6;
     for (const child of this.staticGroup.children) {
@@ -435,19 +371,28 @@ export class SceneRenderer {
     this.renderer.setSize(width, height, false);
   }
 
+  /**
+   * Stop or resume drawing. The app turns this off while the browser is not
+   * rendering the view at all (scrolled far off screen); frames from the
+   * simulation are still accepted, so the picture is current the moment it
+   * comes back.
+   */
+  setActive(active: boolean): void {
+    this.active = active;
+  }
+
   render(): void {
-    if (this.disposed) return;
+    if (this.disposed || !this.active) return;
+    this.agents.draw(performance.now());
     this.controls.update();
     this.renderer.render(this.scene, this.camera);
   }
 
-  /** Fit the camera to the world, looking down the +Z axis at an angle. */
+  /** Fit the camera to the world: from the south-east, looking north-west at an angle. */
   frameCamera(world: WorldDescriptor): void {
-    const cx = (world.bounds.minX + world.bounds.maxX) / 2;
-    const cy = (world.bounds.minY + world.bounds.maxY) / 2;
-    const span = Math.max(world.bounds.maxX - world.bounds.minX, world.bounds.maxY - world.bounds.minY);
-    this.controls.target.set(cx, 0, cy);
-    this.camera.position.set(cx + span * 0.42, span * 0.62, cy + span * 0.78);
+    const pose = cameraPose(world.bounds, 'iso');
+    this.controls.target.copy(pose.target);
+    this.camera.position.copy(pose.position);
     this.camera.updateProjectionMatrix();
     this.controls.update();
   }
@@ -456,15 +401,12 @@ export class SceneRenderer {
     if (this.world) this.frameCamera(this.world);
   }
 
-  /** Top-down orthographic-ish view, the one planners actually read. */
+  /** Top-down orthographic-ish view, the one planners actually read: north up, east right. */
   topView(): void {
     if (!this.world) return;
-    const w = this.world.bounds;
-    const cx = (w.minX + w.maxX) / 2;
-    const cy = (w.minY + w.maxY) / 2;
-    const span = Math.max(w.maxX - w.minX, w.maxY - w.minY);
-    this.controls.target.set(cx, 0, cy);
-    this.camera.position.set(cx, span * 1.15, cy + 0.01);
+    const pose = cameraPose(this.world.bounds, 'top');
+    this.controls.target.copy(pose.target);
+    this.camera.position.copy(pose.position);
     this.controls.update();
   }
 
@@ -472,91 +414,9 @@ export class SceneRenderer {
     this.disposed = true;
     this.controls.dispose();
     this.clearGroup(this.staticGroup);
-    this.clearGroup(this.agentGroup);
     this.clearGroup(this.fieldGroup);
+    this.agents.clear();
+    this.lamps.clear();
     this.renderer.dispose();
   }
-}
-
-/** Simple proxy geometry per agent shape, sized from the pack's declaration. */
-function agentGeometry(kind: AgentKindDescriptor): THREE.BufferGeometry {
-  const [w, l, h] = kind.size;
-  switch (kind.shape) {
-    case 'person': {
-      const geo = new THREE.CapsuleGeometry(Math.max(0.12, w / 2), Math.max(0.2, h - w), 4, 8);
-      return geo;
-    }
-    case 'bike':
-      return new THREE.BoxGeometry(w, h, l);
-    case 'amr': {
-      const geo = new THREE.BoxGeometry(w, h, l);
-      return geo;
-    }
-    case 'forklift':
-      return new THREE.BoxGeometry(w, h, l);
-    case 'truck':
-    case 'car':
-    default: {
-      // Body with a slightly narrower cabin reads as a vehicle from above.
-      const body = new THREE.BoxGeometry(w, h * 0.62, l);
-      body.translate(0, -h * 0.19, 0);
-      const cabin = new THREE.BoxGeometry(w * 0.86, h * 0.42, l * 0.5);
-      cabin.translate(0, h * 0.3, -l * 0.05);
-      const merged = mergeGeometries([body, cabin]);
-      return merged ?? body;
-    }
-  }
-}
-
-/**
- * Minimal geometry merge (position/normal/uv only).
- * Avoids pulling in BufferGeometryUtils, which would also drag in more of the
- * three examples bundle than this needs.
- */
-function mergeGeometries(geometries: THREE.BufferGeometry[]): THREE.BufferGeometry | null {
-  const usable = geometries.filter((g) => g.getAttribute('position'));
-  if (usable.length === 0) return null;
-  let vertexCount = 0;
-  let indexCount = 0;
-  for (const g of usable) {
-    vertexCount += g.getAttribute('position').count;
-    indexCount += g.getIndex() ? g.getIndex()!.count : g.getAttribute('position').count;
-  }
-  const positions = new Float32Array(vertexCount * 3);
-  const normals = new Float32Array(vertexCount * 3);
-  const indices = vertexCount > 65535 ? new Uint32Array(indexCount) : new Uint16Array(indexCount);
-  let vOff = 0;
-  let iOff = 0;
-  for (const g of usable) {
-    if (!g.getAttribute('normal')) g.computeVertexNormals();
-    const pos = g.getAttribute('position');
-    const nrm = g.getAttribute('normal');
-    positions.set(pos.array as Float32Array, vOff * 3);
-    if (nrm) normals.set(nrm.array as Float32Array, vOff * 3);
-    const idx = g.getIndex();
-    if (idx) {
-      for (let i = 0; i < idx.count; i++) indices[iOff + i] = idx.getX(i) + vOff;
-      iOff += idx.count;
-    } else {
-      for (let i = 0; i < pos.count; i++) indices[iOff + i] = i + vOff;
-      iOff += pos.count;
-    }
-    vOff += pos.count;
-    g.dispose();
-  }
-  const merged = new THREE.BufferGeometry();
-  merged.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  merged.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
-  merged.setIndex(new THREE.BufferAttribute(indices, 1));
-  return merged;
-}
-
-function disposeDeep(object: THREE.Object3D): void {
-  object.traverse((child) => {
-    const mesh = child as THREE.Mesh;
-    if (mesh.geometry) mesh.geometry.dispose();
-    const mat = mesh.material;
-    if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
-    else if (mat) (mat as THREE.Material).dispose();
-  });
 }
